@@ -1257,6 +1257,12 @@ export default function RetirementDcCompass({
                 
                 <div className="compass-panel p-5 sm:p-6" data-testid="company-retirement-tax-overview">
                   <h3 className="font-bold text-blue-900">1. まず全額一時金の計算を確認</h3>
+                  <div className="mt-3 rounded-lg border border-blue-100 bg-blue-50 px-4 py-3 text-sm text-blue-900" data-testid="receipt-assumptions">
+                    <p className="font-bold">この計算の前提：会社退職金・DC/iDeCoともに全額一時金</p>
+                    <p className="mt-1">会社退職金：{inputs.companyReceiptYearMonth ? receiptDates(inputs).company.replace('-', '年') + '月' : inputs.companyRetirementAge + '歳'}で受取 ／ DC/iDeCo：{inputs.dcReceiptYearMonth ? receiptDates(inputs).dc.replace('-', '年') + '月' : inputs.dcIdecoReceiptAge + '歳'}で受取</p>
+                    <p className="mt-1 text-xs">{isSameYearReceipt ? '同じ年の受取を合算した結果です。' : '異なる年に受け取る金額・税額・手取りを合計した結果です。'} 下の比較カードは、それぞれのDC受取時期の試算です。</p>
+                    <p className="mt-1 text-xs">「60歳以降の掛金拠出予定」は積立を終える時期です。DC/iDeCoの受取時期とは異なります。</p>
+                  </div>
                   <p className="mt-2 text-xs text-slate-600">同年既受取分を含めた年分の税額から、既徴収税額を差し引いています。</p>
                   <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">{[
                     ['今回の額面合計', inputs.companyRetirementEstimate + results.dcIdecoTotal],
@@ -1408,7 +1414,7 @@ export default function RetirementDcCompass({
                           <div className="flex items-center justify-between gap-3 text-[10px]">
                             <span className="font-bold text-slate-500">概算税額（退職金と合計）</span>
                             <span className="text-right font-bold text-amber-800">
-                              <span className="block">{item.estimatedTax.toLocaleString()}万円</span>
+                              <span className="block">{formatManYenAmount(item.estimatedTax)}万円</span>
                               {item.taxDifferenceFromRetirementEnd !== 0 && (
                                 <span className={`mt-0.5 block text-[9px] font-medium leading-tight ${
                                   item.taxDifferenceFromRetirementEnd < 0 ? 'text-blue-700' : 'text-amber-800'
@@ -1423,7 +1429,7 @@ export default function RetirementDcCompass({
                           <div className="flex items-end justify-between gap-3">
                             <span className="text-[10px] font-bold text-slate-500">会社退職金＋DC手取り</span>
                             <span className="text-base font-extrabold text-[#002D62]">
-                              {Math.round(item.totalNetAmount).toLocaleString()}万円
+                              {formatManYenAmount(item.totalNetAmount)}万円
                             </span>
                           </div>
                           <p className="mt-1 text-right text-[10px] text-slate-500">
