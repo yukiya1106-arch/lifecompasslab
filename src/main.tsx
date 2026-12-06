@@ -360,10 +360,10 @@ function AboutSitePage() {
             本サイトでは、ツールに関するご質問、改善のご提案、ご自身の場合について整理したい方からのお問い合わせを受け付けています。
           </p>
           <p>
-            LIFE COMPASS LABは、石井悠己也が個人で運営する研究・情報発信プロジェクトです。個別の家計、住宅、資産形成、保険、退職後資金などに関するご相談については、内容を確認したうえで、所属先であるFP Office株式会社の相談窓口をご案内する場合があります。
+            LIFE COMPASS LABは、石井悠己也が個人で運営する研究・情報発信プロジェクトです。個別の家計、住宅、資産形成、保険、退職後資金などに関するご相談については、内容を確認したうえで、所属先であるFInFInityの相談窓口をご案内する場合があります。
           </p>
           <p>
-            このフォームへのお問い合わせだけで、FP Office株式会社への相談申込みや顧客登録が行われることはありません。
+            このフォームへのお問い合わせだけで、FInFInityへの相談申込みや顧客登録が行われることはありません。
           </p>
           <p>
             各種ツールの試算結果は、入力条件に基づく概算であり、実際の税額、控除額、社会保険料、住宅ローン審査、相続税額等とは異なる場合があります。
@@ -375,7 +375,7 @@ function AboutSitePage() {
           <div className="space-y-1 text-sm font-semibold leading-7 text-blue">
             <p>ファイナンシャルプランナー</p>
             <p>LIFE COMPASS LAB 運営</p>
-            <p>FP Office株式会社 所属</p>
+            <p>FInFInity 所属</p>
           </div>
           <p>住宅購入、家計、資産形成、保険、退職後資金など、お金に関する相談に携わっています。</p>
           <p>
@@ -417,7 +417,7 @@ function AboutSitePage() {
 
           <div className="border-t border-blue/15 pt-4">
             <h3 className="mb-2 text-sm font-bold tracking-[0.16em] text-navy">現在の所属</h3>
-            <p>FP Office株式会社に所属し、ファイナンシャルプランナーとして相談業務に従事しています。</p>
+            <p>FInFInityに所属し、ファイナンシャルプランナーとして相談業務に従事しています。</p>
           </div>
 
           <p className="border-t border-blue/15 pt-4 text-sm leading-7 text-sub">
