@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { CompassInputs } from '../types';
 import {
   calculateAdjustedPublicPension,
   calculateRetirementTrajectory,
@@ -108,4 +109,28 @@ test('60歳からの繰上げ受取は月0.4%の減額率を反映する', () =>
   });
 
   assert.equal(calculateAdjustedPublicPension(inputs), 136.8);
+});
+
+const historySource: CompassInputs = {
+  birthYearMonth: '1966-07', joinedYearMonth: '1989-04', dcJoinedYearMonth: '2001-10', dcJoinedEndYearMonth: '2026-07',
+  companyRetirementAge: 60, companyRetirementEstimate: 2000, corporateDcEstimate: 500, idecoEstimate: 0,
+  dcIdecoReceiptAge: 65, dcIdecoReceiptMethod: 'lumpSum', publicPensionEstimate: 200, publicPensionStartAge: 65,
+  workAfterRetirement: false, workUntilAge: 65, workAnnualSalary: 0, companyRetirementMonth: 7, companyRetirementPaymentMonth: 8,
+  corporateDcJoinStart: '2001-10', corporateDcJoinEnd: '2026-07', idecoJoinStart: '', idecoJoinEnd: '',
+  hasPastLumpSum: 'yes', pastLumpSums: [{ id: 'old', name: '過去DC', amount: 1000, type: 'corporateDc',
+    receiveYearMonth: '2025-07', joinStart: '2001-10', joinEnd: '2025-07' }],
+};
+test('総合診断は引継いだ過去履歴の控除調整後の一時金を計上する', () => {
+  const inputs = createInputs({ retirementLumpSum: 2000, dcBalance: 500, retirementCompassInputs: historySource });
+  const rows = calculateRetirementTrajectory(inputs, { type: 'lump', startAge: 65 });
+  assert.equal(rows.find(r => r.age === 60)?.retirementLumpSum, 1909.7998);
+  assert.match(rows.find(r => r.age === 60)?.memo || '', /履歴・控除調整後/);
+  assert.equal(rows.find(r => r.age === 59)?.retirementLumpSum, 0); // 既受取1000万円は再加算しない
+});
+test('総合診断でも年をまたぐ会社退職金の支給年月を優先する', () => {
+  const inputs = createInputs({ retirementLumpSum: 2000, dcBalance: 500,
+    retirementCompassInputs: { ...historySource, companyReceiptYearMonth: '2027-01' } });
+  const rows = calculateRetirementTrajectory(inputs, { type: 'lump', startAge: 65 });
+  assert.equal(rows.find(r => r.age === 60)?.retirementLumpSum, 0);
+  assert.equal(rows.find(r => r.age === 61)?.retirementLumpSum, 1909.7998);
 });

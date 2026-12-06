@@ -1,3 +1,7 @@
+import { CalculationBreakdown } from './CalculationBreakdown';
+import { DcPolicyFields } from './DcPolicyFields';
+import { defaultDcProfile } from '../utils/dcPolicy';
+import { calculateRetirementTaxPlan, receiptDates, monthValue, monthLabel, periodMonths, validateCompassInputs } from '../utils/retirementTax';
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
@@ -38,11 +42,8 @@ import {
   runCompassCalculation,
   calculateServiceYears,
   calculateServiceYearsBetween,
-  calculateCompanyRetirementTaxSummary,
   calculateCustomCompassScenario,
-  calculateDcContributionContinuationImpact,
-  calculateDcTimingComparison,
-  buildDcIdecoGuidance
+  calculateDcTimingComparison
 } from '../utils/calculations';
 
 // 年齢計算のためのヘルパー関数
@@ -87,6 +88,7 @@ export default function RetirementDcCompass({
 
     const base: CompassInputs = {
       birthYearMonth: initialBirth,
+      dcContributionProfile: { ...defaultDcProfile },
       joinedYearMonth: calculatedJoined,
       dcJoinedYearMonth: '2001-10', // DC/iDeCo通算加入開始年月
       dcJoinedEndYearMonth: calculatedDcEnd,
@@ -157,6 +159,10 @@ export default function RetirementDcCompass({
     return base;
   });
 
+  React.useEffect(() => { updateSharedData?.({ retirementCompassInputs: inputs }); }, [inputs, updateSharedData]);
+  const [breakdownScenario, setBreakdownScenario] = useState('lump');
+  const [pastNotice, setPastNotice] = useState('');
+
   // 任意プランのスライダー調整用の状態
   const [customLumpSum, setCustomLumpSum] = useState<number>(250);
   const [timingAnnualReturn, setTimingAnnualReturn] = useState<number>(0);
@@ -189,6 +195,9 @@ export default function RetirementDcCompass({
     setActivePreset(null); // 入力変更があったらプリセット選択をクリア
     setInputs(prev => {
       const next = { ...prev, [key]: value };
+      if (key === 'companyRetirementAge') { next.companyServiceEndYearMonth = undefined; next.companyReceiptYearMonth = undefined; }
+      if (key === 'dcIdecoReceiptAge') next.dcReceiptYearMonth = undefined;
+      if (['dcJoinedYearMonth', 'dcJoinedEndYearMonth', 'dcIdecoReceiptAge'].includes(key)) next.dcServicePeriods = undefined;
       
       // DC/iDeCo残高の変更時は、任意プランの初期スライダー値も更新
       if (key === 'corporateDcEstimate' || key === 'idecoEstimate') {
@@ -232,11 +241,13 @@ export default function RetirementDcCompass({
     const corporateDcEstimate = Math.round(projectedTotal * corporateShare * 100) / 100;
     const idecoEstimate = Math.round((projectedTotal - corporateDcEstimate) * 100) / 100;
     const [birthY, birthM] = inputs.birthYearMonth.split('-').map(Number);
-    const contributionEndYearMonth = `${birthY + contributionEndAge}-${String(birthM).padStart(2, '0')}`;
+    const contributionEndYearMonth = monthLabel(monthValue(inputs.birthYearMonth) + Math.round(contributionEndAge * 12));
 
     setInputs(prev => ({
       ...prev,
       dcIdecoReceiptAge: receiptAge,
+      dcReceiptYearMonth: undefined,
+      dcServicePeriods: dcTimingComparison.find(c => c.receiptAge === receiptAge)?.servicePeriods,
       dcJoinedEndYearMonth: contributionEndYearMonth,
       corporateDcJoinEnd: contributionEndYearMonth,
       corporateDcEstimate,
@@ -259,12 +270,14 @@ export default function RetirementDcCompass({
   const setDcContributionEndAge = (age: number) => {
     const [birthY, birthM] = inputs.birthYearMonth.split('-').map(Number);
     if (!Number.isFinite(birthY) || !Number.isFinite(birthM)) return;
-    const yearMonth = `${birthY + age}-${String(birthM).padStart(2, '0')}`;
+    const candidate = calculateDcTimingComparison({ ...inputs, dcIdecoReceiptAge: Math.max(inputs.dcIdecoReceiptAge, age) }, timingAnnualReturn, timingMonthlyContribution, timingBaseBalance).find(c => c.receiptAge === age);
+    const yearMonth = candidate ? monthLabel(monthValue(inputs.birthYearMonth) + Math.round(candidate.contributionEndAge * 12)) : receiptDates(inputs).companyEnd;
 
     setActivePreset(null);
     setInputs(prev => ({
       ...prev,
       dcJoinedEndYearMonth: yearMonth,
+      dcServicePeriods: candidate?.servicePeriods,
       corporateDcJoinEnd: yearMonth,
       dcIdecoReceiptAge: Math.max(prev.dcIdecoReceiptAge, age),
     }));
@@ -275,6 +288,11 @@ export default function RetirementDcCompass({
 
   // 過去の一時金追加
   const addPastLumpSum = () => {
+    if (!tempPastLump.receiveYearMonth || !tempPastLump.joinStart || !tempPastLump.joinEnd || tempPastLump.joinEnd <= tempPastLump.joinStart || tempPastLump.joinEnd > tempPastLump.receiveYearMonth || tempPastLump.amount <= 0) {
+      setPastNotice('受取額は0より大きい金額、期間は開始月より後・受取月以前の終了月を指定してください。');
+      return;
+    }
+    setPastNotice('履歴を登録し、計算に反映しました。計算の過程で適用理由を確認できます。');
     const newItem: PastLumpSum = {
       ...tempPastLump,
       id: Math.random().toString(36).substr(2, 9)
@@ -420,6 +438,8 @@ export default function RetirementDcCompass({
     }
   };
 
+  const inputErrors = validateCompassInputs(inputs);
+
   // 計算処理の実行
   const results = useMemo(() => {
     return runCompassCalculation(inputs);
@@ -465,28 +485,7 @@ export default function RetirementDcCompass({
         }
       }
 
-      // 2. 過去一時金の対象期間と現職期間の重複チェック (例: 過去一時金受取年月と現職入社年月が2010年04月で、対象期間が2020年03月まで)
-      if (inputs.joinedYearMonth && item.joinStart && item.joinEnd) {
-        const [currY, currM] = inputs.joinedYearMonth.split('-').map(Number);
-        const [startY, startM] = item.joinStart.split('-').map(Number);
-        const [endY, endM] = item.joinEnd.split('-').map(Number);
 
-        if (!isNaN(currY) && !isNaN(currM) && !isNaN(startY) && !isNaN(startM) && !isNaN(endY) && !isNaN(endM)) {
-          const currTotal = currY * 12 + currM;
-          const startTotal = startY * 12 + startM;
-          const endTotal = endY * 12 + endM;
-
-          // 過去一時金の対象期間（joinStart〜joinEnd）が現職期間（joinedYearMonth〜）と重複している場合
-          // 特に joinEnd が joinedYearMonth より大きい（後である）場合
-          if (endTotal > currTotal && startTotal <= currTotal) {
-            result.hasInconsistency = true;
-            result.hasJobOverlap = true;
-            result.messages.push(
-              `過去一時金「${item.name || '過去退職金等'}」の対象期間（〜${item.joinEnd}）と、現職の勤続期間（${inputs.joinedYearMonth}〜）に重複があります。通常、前職の退職等に伴い一時金が支払われた場合、その対象期間は前職の退職年月までとなります。この入力内容では、重複期間が大きく表示されている可能性がありますので、入力内容をご確認ください。`
-            );
-          }
-        }
-      }
     });
 
     return result;
@@ -494,19 +493,19 @@ export default function RetirementDcCompass({
 
   // 現在の年齢
   const currentAge = useMemo(() => {
-    return calculateAgeAtYM(inputs.birthYearMonth, '2026-07') || 60;
+    return calculateAgeAtYM(inputs.birthYearMonth, new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit' }).format(new Date())) || 60;
   }, [inputs.birthYearMonth]);
 
   // 勤続年数
   const serviceYears = useMemo(() => {
-    return calculateServiceYears(inputs.joinedYearMonth, inputs.birthYearMonth, inputs.companyRetirementAge);
-  }, [inputs.joinedYearMonth, inputs.birthYearMonth, inputs.companyRetirementAge]);
+    return calculateServiceYearsBetween(inputs.joinedYearMonth, receiptDates(inputs).companyEnd);
+  }, [inputs.joinedYearMonth, inputs.birthYearMonth, inputs.companyRetirementAge, inputs.companyServiceEndYearMonth]);
 
   // DC/iDeCoの通算加入期間
   const dcServiceYears = useMemo(() => {
     const start = inputs.dcJoinedYearMonth || inputs.joinedYearMonth;
-    return calculateServiceYearsBetween(start, inputs.dcJoinedEndYearMonth);
-  }, [inputs.dcJoinedYearMonth, inputs.joinedYearMonth, inputs.dcJoinedEndYearMonth]);
+    return inputs.dcServicePeriods ? Math.ceil(periodMonths(inputs.dcServicePeriods).size / 12) : calculateServiceYearsBetween(start, inputs.dcJoinedEndYearMonth);
+  }, [inputs.dcJoinedYearMonth, inputs.joinedYearMonth, inputs.dcJoinedEndYearMonth, inputs.dcServicePeriods]);
 
   const dcPeriodCheck = useMemo(() => {
     const [birthY, birthM] = (inputs.birthYearMonth || '').split('-').map(Number);
@@ -539,10 +538,6 @@ export default function RetirementDcCompass({
     );
   }, [inputs, timingAnnualReturn, timingMonthlyContribution, timingBaseBalance]);
 
-  const dcContributionImpact = useMemo(() => {
-    return calculateDcContributionContinuationImpact(inputs);
-  }, [inputs]);
-
   // チャート用データ
   const chartData = useMemo(() => {
     const s1 = results.lumpSumScenario;
@@ -564,7 +559,7 @@ export default function RetirementDcCompass({
         '額面総額': inputs.companyRetirementEstimate + results.dcIdecoTotal
       },
       {
-        name: '同年配分例',
+        name: '配分例',
         '手取り総額': Math.round(s3.cumulativeNetWithCompanyRetirement),
         '概算税額等': Math.round((inputs.companyRetirementEstimate + results.dcIdecoTotal) - s3.cumulativeNetWithCompanyRetirement),
         '額面総額': inputs.companyRetirementEstimate + results.dcIdecoTotal
@@ -935,12 +930,18 @@ export default function RetirementDcCompass({
                     )}
                   </div>
 
+                  <div className="space-y-2 border-t pt-3">
+                    <p className="font-bold text-slate-700">受取年月を詳しく指定（空欄なら年齢から推定）</p>
+                    {([['companyServiceEndYearMonth', '会社の勤続終了年月'], ['companyReceiptYearMonth', '会社退職金の受取年月'], ['dcReceiptYearMonth', 'DC/iDeCoの受取年月']] as const).map(([key, label]) => <label key={key} className="block">{label}<input type="month" value={inputs[key] || ''} onChange={e => handleInputChange(key, e.target.value || undefined)} className="mt-1 block w-full rounded border border-slate-300 p-2" /></label>)}
+                    <p className="text-slate-500">対象期間は開始月から終了月の直前までの経過月数で概算します。年をまたぐ支給は受取年月を指定してください。</p>
+                  </div>
                   {/* 過去の一時金受取履歴 */}
                   <div className="border-t border-slate-100 pt-3">
                     <label className="block text-[10px] font-bold text-slate-600 mb-1">
-                      過去に受け取った退職金・DC一時金の登録 (19年以内)
+                      既に受け取った退職金・DC一時金（同年分も登録）
                     </label>
                     <select
+                      aria-label="過去の一時金の有無"
                       value={inputs.hasPastLumpSum}
                       onChange={(e) => handleInputChange('hasPastLumpSum', e.target.value)}
                       className="block w-full rounded-md border border-slate-300 px-2 py-1.5 text-xs text-slate-800"
@@ -950,6 +951,8 @@ export default function RetirementDcCompass({
                       <option value="unknown">不明（退職票等がない）</option>
                     </select>
 
+                    {inputs.hasPastLumpSum === 'yes' && <p className="mt-2 rounded bg-blue-50 p-2 text-blue-900">登録済み {inputs.pastLumpSums.length}件。フォームへ入力した後、「一時金を追加」を押すと計算に反映されます。</p>}
+                    {pastNotice && <p role="status" className="mt-2 text-blue-800">{pastNotice}</p>}
                     {inputs.hasPastLumpSum === 'yes' && (
                       <div className="mt-3 bg-slate-50 p-3 rounded-lg border border-slate-200 space-y-2.5">
                         <span className="text-[9px] font-bold text-slate-500 block">過去に受け取った退職金・DC一時金の新規追加</span>
@@ -959,12 +962,14 @@ export default function RetirementDcCompass({
                           <div className="grid grid-cols-2 gap-1">
                             <input
                               type="text"
+                              aria-label="履歴の名称"
                               value={tempPastLump.name}
                               onChange={(e) => setTempPastLump({ ...tempPastLump, name: e.target.value })}
                               className="block w-full rounded-md border border-slate-300 px-1.5 py-1 text-[10px]"
                               placeholder="例：前職退職金、前職DC一時金"
                             />
                             <select
+                              aria-label="履歴の種類"
                               value={tempPastLump.type}
                               onChange={(e) => setTempPastLump({ ...tempPastLump, type: e.target.value as any })}
                               className="block w-full rounded-md border border-slate-300 px-1.5 py-1 text-[10px]"
@@ -984,6 +989,7 @@ export default function RetirementDcCompass({
                             <input
                               type="number"
                               placeholder="0"
+                              aria-label="履歴の受取額"
                               value={tempPastLump.amount === 0 ? '' : tempPastLump.amount}
                               onChange={(e) => {
                                 const raw = e.target.value;
@@ -1011,6 +1017,7 @@ export default function RetirementDcCompass({
                             </label>
                             <input
                               type="month"
+                              aria-label="履歴の受取年月"
                               value={tempPastLump.receiveYearMonth}
                               onChange={(e) => setTempPastLump({ ...tempPastLump, receiveYearMonth: e.target.value })}
                               className="block w-full rounded-md border border-slate-300 px-2 py-1 text-xs"
@@ -1031,12 +1038,14 @@ export default function RetirementDcCompass({
                           <div className="grid grid-cols-2 gap-2">
                             <input
                               type="month"
+                              aria-label="履歴の開始年月"
                               value={tempPastLump.joinStart}
                               onChange={(e) => setTempPastLump({ ...tempPastLump, joinStart: e.target.value })}
                               className="block w-full rounded-md border border-slate-300 px-2 py-1 text-xs"
                             />
                             <input
                               type="month"
+                              aria-label="履歴の終了年月"
                               value={tempPastLump.joinEnd}
                               onChange={(e) => setTempPastLump({ ...tempPastLump, joinEnd: e.target.value })}
                               className="block w-full rounded-md border border-slate-300 px-2 py-1 text-xs"
@@ -1045,6 +1054,7 @@ export default function RetirementDcCompass({
                           <span className="text-[7.5px] text-slate-400 mt-1 block leading-tight">※ その一時金の計算対象になった勤務期間・加入期間</span>
                         </div>
 
+                        <label className="block text-[10px] text-slate-600">既徴収税額（所得税等＋住民税、万円・任意）<input type="number" min="0" step="0.0001" value={tempPastLump.paidTax ?? ''} onChange={e => setTempPastLump({ ...tempPastLump, paidTax: e.target.value === '' ? undefined : Math.max(0, Number(e.target.value)) })} className="mt-1 block w-full rounded border border-slate-300 p-2" /><span>同年分の計算に使用。未入力なら推計したことを内訳に表示します。</span></label>
                         {tempPastLump.joinEnd && tempPastLump.receiveYearMonth && tempPastLump.joinEnd > tempPastLump.receiveYearMonth && (
                           <div className="bg-amber-50 border border-amber-200 p-2.5 rounded-lg text-[9px] text-amber-900 leading-relaxed animate-fadeIn">
                             対象期間の終了年月が、受取年月より後になっています。前職退職金などの場合、通常は受取時点までの勤続期間を確認します。受取年月または対象期間をご確認ください。
@@ -1200,7 +1210,7 @@ export default function RetirementDcCompass({
             <nav className="-mb-px flex flex-wrap gap-x-6 sm:gap-x-8 overflow-x-visible" aria-label="Tabs">
               {[
                 { id: 'summary', name: '受取プラン', icon: MapPin },
-                { id: 'deduction', name: '計算内訳', icon: ReceiptText },
+                { id: 'deduction', name: '計算の過程', icon: ReceiptText },
                 { id: 'assumptions', name: '計算根拠', icon: BookOpenCheck }
               ].map((tab) => {
                 const isActive = activeTab === tab.id;
@@ -1225,179 +1235,36 @@ export default function RetirementDcCompass({
           </div>
 
           {/* Tab Contents */}
+          {inputErrors.length > 0 ? <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900"><strong>入力内容を確認してください</strong>{inputErrors.map(error => <p key={error} className="mt-2">{error}</p>)}</div> : <>
+          {activeTab === 'summary' && <DcPolicyFields value={inputs.dcContributionProfile} onChange={p => handleInputChange('dcContributionProfile', p)} birthYearMonth={inputs.birthYearMonth} />}
+          {activeTab === 'summary' && dcTimingComparison.some(c => c.contributionNotes?.length) && <details className="my-3 rounded border border-amber-200 bg-amber-50 p-3 text-xs"><summary className="cursor-pointer font-bold">比較表の掛金に適用した条件</summary>{[...new Set(dcTimingComparison.flatMap(c => c.contributionNotes || []))].map(note => <p key={note} className="mt-2">{note}</p>)}</details>}
           {/* ==================== 1. 受取プラン (Summary & Comparison Combined) ==================== */}
           {activeTab === 'summary' && (() => {
             const compRet = inputs.companyRetirementEstimate;
-            const companyDeduction = results.companyRetirementDeduction;
-            const sameYearDeduction = results.combinedAdjustedDeduction;
             const dcTotal = results.dcIdecoTotal;
-            const isSameYearReceipt = inputs.companyRetirementAge === inputs.dcIdecoReceiptAge;
-            const availableDcDeduction = isSameYearReceipt
-              ? Math.max(0, sameYearDeduction - compRet)
-              : results.dcIdecoAdjustedDeduction;
+            const isSameYearReceipt = results.lumpSumScenario.sameYearReceipt;
+            const dcTaxYear = results.taxPlan.years.find(y => y.year === Number(receiptDates(inputs).dc.slice(0, 4)));
+            const availableDcDeduction = Math.max(0, (dcTaxYear?.analysis.adjustedDeduction || 0) - (dcTaxYear?.priorSameYearAmount || 0) - (isSameYearReceipt ? compRet : 0));
             const excessAmount = Math.max(0, dcTotal - availableDcDeduction);
             const summaryTitle = results.summaryTitle;
             const summaryText = results.summaryText;
-            const companyTaxSummary = calculateCompanyRetirementTaxSummary(
-              compRet,
-              companyDeduction
-            );
-
-            // 動的な今回の確認ポイント (3つに厳選・インライン背景)
-            const point1 = results.isCompanyRetirementExcess ? (
-              <span>
-                会社退職金（<span className="bg-blue-50 text-blue-900 border border-blue-100 px-1 py-0.5 rounded font-bold">{compRet.toLocaleString()}万円</span>）は、会社退職金単体の退職所得控除（<span className="bg-blue-50 text-blue-900 border border-blue-100 px-1 py-0.5 rounded font-bold">{companyDeduction.toLocaleString()}万円</span>）を超える見込みです。
-              </span>
-            ) : (
-              <span>
-                会社退職金（<span className="bg-blue-50 text-blue-900 border border-blue-100 px-1 py-0.5 rounded font-bold">{compRet.toLocaleString()}万円</span>）は、会社退職金単体の退職所得控除（<span className="bg-blue-50 text-blue-900 border border-blue-100 px-1 py-0.5 rounded font-bold">{companyDeduction.toLocaleString()}万円</span>）の範囲内に収まる見込みです。
-              </span>
-            );
-
-            let point2 = null;
-            if (results.isCompanyRetirementExcess) {
-              point2 = (
-                <span>
-                  会社退職金のみで控除額を超えています。DC/iDeCo一時金は、{isSameYearReceipt ? '同年分として会社退職金と合算' : '受取年ごとの調整後控除額で別に計算'}します。
-                </span>
-              );
-            } else if (dcTotal <= availableDcDeduction) {
-              point2 = (
-                <span>
-                  DC/iDeCoの想定残高（<span className="bg-blue-50 text-blue-900 border border-blue-100 px-1 py-0.5 rounded font-bold">{dcTotal.toLocaleString()}万円</span>）は、{isSameYearReceipt ? '同年受取の控除残額' : '受取順序を反映した控除額'}（<span className="bg-blue-50 text-blue-900 border border-blue-100 px-1 py-0.5 rounded font-bold">{availableDcDeduction.toLocaleString()}万円</span>）に収まる目安です。
-                </span>
-              );
-            } else {
-              point2 = (
-                <span>
-                  DC/iDeCoを全額一時金で受け取ると、{isSameYearReceipt ? '同年受取の控除残額' : '受取順序を反映した控除額'}（<span className="bg-blue-50 text-blue-900 border border-blue-100 px-1 py-0.5 rounded font-bold">{availableDcDeduction.toLocaleString()}万円</span>）を <span className="bg-amber-50 text-amber-950 border border-amber-200 px-1 py-0.5 rounded font-bold">{excessAmount.toLocaleString()}万円</span> 超え、その2分の1が課税退職所得となる計算です。
-                </span>
-              );
-            }
-
-            const point3 = (
-              <span>
-                働き終える年に受け取るかどうかは、給与収入が終わる時期と生活費の切り替わりを見ながら確認すると整理しやすくなります。
-              </span>
-            );
+            const point1 = <span>登録済みの履歴は {inputs.hasPastLumpSum === 'yes' ? inputs.pastLumpSums.length : 0}件。受取年・種類・期間から調整の対象を判定しています。</span>;
+            const point2 = <span>会社退職金とDC/iDeCoは{isSameYearReceipt ? '同じ年分として合算' : '受取年ごとに計算'}します。税額は配分を変えるたびに再計算します。</span>;
+            const point3 = <span>「計算の過程」では、対象外の理由も含めて各履歴を説明できます。説明文のコピーにも対応しています。</span>;
 
             return (
               <div className="flex flex-col gap-8 animate-fadeIn" id="tab-summary-content">
                 
-                {/* 1. 会社退職金の課税関係 */}
-                <div
-                  className="compass-panel p-5 sm:p-6"
-                  data-testid="company-retirement-tax-overview"
-                >
-                  <div className="border-b border-slate-200 pb-4">
-                    <h3 className="flex items-center space-x-2 text-xs font-bold uppercase tracking-widest text-slate-400">
-                      <span className="h-1.5 w-1.5 rounded-full bg-[#1D4ED8]"></span>
-                      <span>1. まず会社退職金の課税関係</span>
-                    </h3>
-                    <p className="mt-2 max-w-3xl text-xs leading-relaxed text-slate-600">
-                      DC・iDeCoの受取時期を比べる前に、会社退職金の額面から退職所得控除、課税退職所得、概算税額までを順番に確認します。
-                    </p>
-                  </div>
-
-                  <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                    <div className="rounded-lg border border-slate-200 bg-white p-4">
-                      <span className="block text-[10px] font-bold text-slate-500">会社退職金の額面</span>
-                      <span className="mt-1.5 block text-xl font-extrabold text-[#002D62]">
-                        {formatManYenAmount(compRet)}万円
-                      </span>
-                      <span className="mt-1 block text-[10px] text-slate-400">
-                        想定勤続年数：{serviceYears}年
-                      </span>
-                    </div>
-
-                    <div className="rounded-lg border border-blue-100 bg-blue-50/45 p-4">
-                      <span className="block text-[10px] font-bold text-slate-500">今回使える退職所得控除</span>
-                      <span className="mt-1.5 block text-xl font-extrabold text-blue-900">
-                        {formatManYenAmount(companyDeduction)}万円
-                      </span>
-                      <span className="mt-1 block text-[10px] text-slate-500">
-                        調整前 {formatManYenAmount(results.companyOriginalDeduction)}万円
-                        {results.companyReductionAmount > 0
-                          ? ` − 重複調整 ${formatManYenAmount(results.companyReductionAmount)}万円`
-                          : '（重複調整なし）'}
-                      </span>
-                    </div>
-
-                    <div className={`rounded-lg border p-4 ${
-                      companyTaxSummary.excessAmount > 0
-                        ? 'border-amber-200 bg-amber-50'
-                        : 'border-emerald-200 bg-emerald-50'
-                    }`}>
-                      <span className="block text-[10px] font-bold text-slate-500">控除を超える額</span>
-                      <span className={`mt-1.5 block text-xl font-extrabold ${
-                        companyTaxSummary.excessAmount > 0 ? 'text-amber-950' : 'text-emerald-800'
-                      }`}>
-                        {formatManYenAmount(companyTaxSummary.excessAmount)}万円
-                      </span>
-                      <span className="mt-1 block text-[10px] text-slate-500">
-                        額面 − 調整後控除
-                      </span>
-                    </div>
-
-                    <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
-                      <span className="block text-[10px] font-bold text-slate-500">課税退職所得の目安</span>
-                      <span className="mt-1.5 block text-xl font-extrabold text-slate-900">
-                        {formatManYenAmount(companyTaxSummary.taxableRetirementIncome)}万円
-                      </span>
-                      <span className="mt-1 block text-[10px] text-slate-500">
-                        控除超過額 × 1/2
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-[1.4fr_1fr]">
-                    <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-4">
-                      <h4 className="text-xs font-bold text-[#002D62]">計算の流れ</h4>
-                      <div className="mt-3 flex flex-wrap items-center gap-2 font-mono text-xs leading-relaxed text-slate-700">
-                        <span className="rounded bg-white px-2 py-1 font-bold">{formatManYenAmount(compRet)}万円</span>
-                        <span>−</span>
-                        <span className="rounded bg-blue-50 px-2 py-1 font-bold text-blue-900">{formatManYenAmount(companyDeduction)}万円</span>
-                        <span>＝</span>
-                        <span className="rounded bg-amber-50 px-2 py-1 font-bold text-amber-900">{formatManYenAmount(companyTaxSummary.excessAmount)}万円</span>
-                        <span>× 1/2 ＝</span>
-                        <span className="rounded bg-white px-2 py-1 font-extrabold text-[#002D62]">{formatManYenAmount(companyTaxSummary.taxableRetirementIncome)}万円</span>
-                      </div>
-                      <p className="mt-2 text-[10px] leading-relaxed text-slate-500">
-                        一般退職手当等として、控除を超える額の2分の1を課税退職所得とする概算です。
-                      </p>
-                    </div>
-
-                    <div className="rounded-lg border border-[#B8CDF6] bg-[#F3F7FF] p-4">
-                      <div className="flex items-center justify-between gap-3 border-b border-blue-100 pb-2">
-                        <span className="text-xs font-bold text-slate-600">会社退職金単体の概算税額</span>
-                        <span className="text-lg font-extrabold text-[#002D62]">
-                          {pastLumpSumInconsistency.hasInconsistency
-                            ? '要確認'
-                            : `${formatManYenAmount(companyTaxSummary.estimatedTax)}万円`}
-                        </span>
-                      </div>
-                      <div className="mt-2 flex items-center justify-between gap-3">
-                        <span className="text-xs font-bold text-slate-600">概算手取り</span>
-                        <span className="text-lg font-extrabold text-blue-700">
-                          {pastLumpSumInconsistency.hasInconsistency
-                            ? '要確認'
-                            : `${formatManYenAmount(companyTaxSummary.estimatedNetAmount)}万円`}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="mt-4 rounded-lg border border-slate-200 bg-white p-4 text-[11px] leading-relaxed text-slate-600">
-                    <p className="font-bold text-[#002D62]">この結果の読み方</p>
-                    <p className="mt-1.5">
-                      {isSameYearReceipt
-                        ? '上記は会社退職金だけを先に切り分けた基準です。同じ年にDC・iDeCo一時金も受け取る場合は、この税額を単純に足さず、同年の一時金を合算して下の受取プランで再計算します。'
-                        : 'DC・iDeCoを別の年に受け取る場合、会社退職金側はこの単体計算を起点とし、DC・iDeCo側は受取年の調整後控除額で別に確認します。'}
-                    </p>
-                    <p className="mt-1.5 text-slate-500">
-                      概算税額は所得税・復興特別所得税・住民税の簡易合計です。勤続5年以下の短期退職手当等、特定役員退職手当等、障害退職、退職所得の受給に関する申告書を提出しない場合などは扱いが異なるため、個別に確認します。
-                    </p>
-                  </div>
+                <div className="compass-panel p-5 sm:p-6" data-testid="company-retirement-tax-overview">
+                  <h3 className="font-bold text-blue-900">1. まず全額一時金の計算を確認</h3>
+                  <p className="mt-2 text-xs text-slate-600">同年既受取分を含めた年分の税額から、既徴収税額を差し引いています。</p>
+                  <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">{[
+                    ['今回の額面合計', inputs.companyRetirementEstimate + results.dcIdecoTotal],
+                    ['受取年ごとの控除額合計', results.taxPlan.years.reduce((sum, y) => sum + y.analysis.adjustedDeduction, 0)],
+                    ['今回の概算税額', results.taxPlan.estimatedTax], ['今回の手取り', results.taxPlan.netAmount],
+                  ].map(([label, value]) => <div key={String(label)} className="rounded-lg border border-blue-100 bg-blue-50/40 p-4"><span className="block text-xs text-slate-500">{label}</span><strong className="mt-2 block text-xl text-blue-900">{formatManYenAmount(Number(value))}万円</strong></div>)}</div>
+                  <button type="button" onClick={() => { setBreakdownScenario('lump'); setActiveTab('deduction'); }} className="mt-4 rounded bg-blue-700 px-4 py-2 text-xs font-bold text-white">計算の過程を見る</button>
+                  {results.taxPlan.years.flatMap(y => y.warnings).map((w, i) => <p key={i} className="mt-2 text-xs text-amber-900">{w}</p>)}
                 </div>
 
                 {/* 2. DC/iDeCoをいつ受け取るか */}
@@ -1429,7 +1296,7 @@ export default function RetirementDcCompass({
                       </span>
                     </label>
                     <label className="block">
-                      <span className="mb-1 block text-[10px] font-bold text-slate-500">継続する掛金（月額）</span>
+                      <span className="mb-1 block text-[10px] font-bold text-slate-500">退職後のiDeCo希望掛金（月額）</span>
                       <span className="relative block">
                         <input
                           type="number"
@@ -1464,7 +1331,7 @@ export default function RetirementDcCompass({
                       </span>
                     </label>
                     <p className="sm:col-span-3 text-[10px] leading-relaxed text-slate-600">
-                      各カードは、同じ受取年齢で「退職時に拠出終了」と「表示年齢まで掛金を継続」を比較します。75歳受取は70歳で拠出を終え、その後は運用だけを続ける計算です。
+                      各カードは、同じ受取年齢で「退職時に拠出終了」と「加入条件を満たす月だけ拠出」を比較します。拠出は最長70歳になる前月までで、受給開始などの条件により早く終了します。
                     </p>
                   </div>
 
@@ -1602,7 +1469,7 @@ export default function RetirementDcCompass({
                           • 【退職時終了との比較】は、表示中の結果へ足す金額ではなく、同じ受取年齢で会社退職時に掛金を止めた場合との差です。
                         </p>
                         <p>
-                          • 基準残高{timingBaseBalance.toLocaleString()}万円に、月額{timingMonthlyContribution.toLocaleString()}万円の掛金と年率{timingAnnualReturn}%の運用を反映しています。口座管理手数料や商品ごとの値動きは含みません。
+                          • 基準残高{timingBaseBalance.toLocaleString()}万円に、希望月額{timingMonthlyContribution.toLocaleString()}万円を加入条件・上限で調整した掛金と年率{timingAnnualReturn}%の運用を反映しています。口座管理手数料や商品ごとの値動きは含みません。
                         </p>
                         <p>
                           • 控除額の増加がそのまま節税額になるわけではありません。概算税額の下段に、退職時に拠出を終える場合との税額差を表示しています。
@@ -1643,13 +1510,7 @@ export default function RetirementDcCompass({
                       <span>現在設定の確認メモ</span>
                     </h4>
                     <div className="space-y-2">
-                      {buildDcIdecoGuidance(
-                        inputs,
-                        results.dcIdecoTotal,
-                        results.companyRetirementDeduction,
-                        results.combinedAdjustedDeduction,
-                        results.dcIdecoAdjustedDeduction
-                      ).slice(0, 2).map((adv, idx) => (
+                      {results.keyPoints.slice(0, 2).map((adv, idx) => (
                         <div key={idx} className="flex items-start space-x-1.5 text-[11px] text-slate-700 leading-relaxed">
                           <span className="text-[#1D4ED8] mt-1 shrink-0">•</span>
                           <span>{adv}</span>
@@ -1938,616 +1799,12 @@ export default function RetirementDcCompass({
           })()}
 
           {/* ==================== 2. 計算の内訳 (Deduction Framework Details) ==================== */}
-          {activeTab === 'deduction' && (
-            <div className="space-y-6 bg-slate-50 p-6 rounded-2xl border border-slate-200 animate-fadeIn" id="tab-deduction-content">
-              {pastLumpSumInconsistency.hasInconsistency && (
-                <div className="bg-amber-50 border border-amber-200 p-4 rounded-xl text-xs text-amber-900 space-y-1.5 animate-fadeIn">
-                  <span className="font-bold flex items-center space-x-1.5 text-amber-800">
-                    <AlertCircle className="h-4.5 w-4.5" />
-                    <span>入力整合性の確認ポイント（要確認）</span>
-                  </span>
-                  <p className="leading-relaxed">
-                    過去一時金の入力内容に不整合があるため、以下に表示される控除額や重複期間は目安としてご覧ください。入力内容をご確認ください。
-                  </p>
-                </div>
-              )}
-
-              {/* Section 1: 今回の控除枠の使い方 */}
-              <div className="space-y-3">
-                <h3 className="text-sm font-bold text-slate-800 flex items-center space-x-1.5">
-                  <span className="inline-block h-3.5 w-1 bg-blue-700"></span>
-                  <span>1. 今回の控除枠の使い方</span>
-                </h3>
-
-                {/* 退職所得控除の計算内訳 */}
-                <div className="bg-white p-4.5 rounded-xl border border-slate-200 shadow-sm space-y-3">
-                  <span className="flex items-center border-b pb-1.5 text-xs font-bold text-slate-800">
-                    <ReceiptText className="mr-1.5 h-4 w-4 text-[#2F6FED]" />
-                    退職所得控除の計算内訳
-                  </span>
-                  
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-                    {/* 左：会社退職金控除内訳 */}
-                    <div className="bg-slate-50 p-3.5 rounded-lg border border-slate-200/80 space-y-2">
-                      <div className="font-bold text-slate-700 pb-1 border-b border-slate-200">
-                        【会社退職金】
-                      </div>
-                      <div className="flex justify-between py-1 border-b border-dashed border-slate-200">
-                        <span className="text-slate-500">今回の会社退職金の控除額</span>
-                        <span className="font-semibold text-slate-700">
-                          {results.companyOriginalDeduction.toLocaleString()}万円
-                        </span>
-                      </div>
-                      <div className="flex justify-between py-1 border-b border-dashed border-slate-200">
-                        <span className="text-slate-500">過去退職金等との重複で差し引かれる額</span>
-                        <span className="font-semibold text-red-600">
-                          {results.companyReductionAmount > 0 ? `-${results.companyReductionAmount.toLocaleString()}万円` : '0万円'}
-                        </span>
-                      </div>
-                      <div className="flex justify-between py-1 font-bold text-slate-800 bg-blue-50/50 px-1.5 rounded mt-1">
-                        <span>今回会社退職金で使える控除額 (重複調整後)</span>
-                        <span className="text-blue-900 font-extrabold">
-                          {results.companyRetirementDeduction.toLocaleString()}万円
-                        </span>
-                      </div>
-                      <span className="text-[10px] text-slate-400 block pt-0.5">
-                        ※ 想定勤続年数: {serviceYears}年
-                      </span>
-                    </div>
-
-                    {/* 右：DC/iDeCo控除内訳 */}
-                    <div className="bg-slate-50 p-3.5 rounded-lg border border-slate-200/80 space-y-2">
-                      <div className="font-bold text-slate-700 pb-1 border-b border-slate-200">
-                        【DC / iDeCo】
-                      </div>
-                      <div className="flex justify-between py-1 border-b border-dashed border-slate-200">
-                        <span className="text-slate-500">DC/iDeCoの通算加入期間による控除額</span>
-                        <span className="font-semibold text-slate-700">
-                          {results.dcIdecoOriginalDeduction.toLocaleString()}万円
-                        </span>
-                      </div>
-                      <div className="flex justify-between py-1 border-b border-dashed border-slate-200">
-                        <span className="text-slate-500">過去退職金との重複期間で差し引かれる控除額</span>
-                        <span className="font-semibold text-red-600">
-                          {results.dcIdecoReductionAmount > 0 ? `-${results.dcIdecoReductionAmount.toLocaleString()}万円` : '0万円'}
-                        </span>
-                      </div>
-                      <div className="flex justify-between py-1 font-bold text-slate-800 bg-indigo-50/50 px-1.5 rounded mt-1">
-                        <span>今回DC/iDeCoで使える控除額</span>
-                        <span className="text-indigo-900 font-extrabold">
-                          {results.dcIdecoAdjustedDeduction.toLocaleString()}万円
-                        </span>
-                      </div>
-                      <span className="text-[10px] text-slate-400 block pt-0.5">
-                        ※ 通算加入期間: {dcServiceYears}年
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mt-4">
-                  {/* カード1: 会社退職金用の控除額 */}
-                  <div className="bg-blue-50/60 p-4 rounded-xl border border-blue-100 flex flex-col justify-between">
-                    <span className="text-xs font-bold text-slate-500 block">会社退職金用の控除枠</span>
-                    <span className="text-lg font-extrabold text-blue-900 mt-2 block">
-                      {results.companyRetirementDeduction.toLocaleString()}万円
-                    </span>
-                  </div>
-
-                  {/* カード2: DC/iDeCo用の控除額 */}
-                  <div className="bg-indigo-50/60 p-4 rounded-xl border border-indigo-100 flex flex-col justify-between">
-                    <span className="text-xs font-bold text-slate-500 block">DC/iDeCo用の控除枠</span>
-                    <span className="text-lg font-extrabold text-indigo-900 mt-2 block">
-                      {results.dcIdecoDeduction.toLocaleString()}万円
-                    </span>
-                  </div>
-                  
-                  {/* カード3: 会社退職金 */}
-                  <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 flex flex-col justify-between">
-                    <span className="text-xs font-bold text-slate-500 block">会社退職金</span>
-                    <span className="text-lg font-extrabold text-slate-800 mt-2 block">
-                      {inputs.companyRetirementEstimate.toLocaleString()}万円
-                    </span>
-                  </div>
-                  
-                  {/* カード4: 収まり状況 */}
-                  {inputs.companyRetirementEstimate <= results.companyRetirementDeduction ? (
-                    <div className="bg-emerald-50 p-4 rounded-xl border border-emerald-200 flex flex-col justify-between ring-1 ring-emerald-300">
-                      <span className="text-xs font-bold text-emerald-800 block">会社退職金単体の控除残額</span>
-                      <span className="text-lg font-extrabold text-emerald-800 mt-2 block">
-                        {Math.max(0, results.companyRetirementDeduction - inputs.companyRetirementEstimate).toLocaleString()}万円
-                      </span>
-                    </div>
-                  ) : (
-                    <div className="bg-amber-50 p-4 rounded-xl border border-amber-200 flex flex-col justify-between">
-                      <span className="text-xs font-bold text-amber-800 block">控除を超える額</span>
-                      <span className="text-lg font-extrabold text-amber-800 mt-2 block">
-                        {Math.max(0, inputs.companyRetirementEstimate - results.companyRetirementDeduction).toLocaleString()}万円
-                      </span>
-                    </div>
-                  )}
-                </div>
-
-                <p className="text-xs text-slate-600 mt-2 leading-relaxed bg-white p-3 rounded-lg border border-slate-100">
-                  {inputs.companyRetirementEstimate <= results.companyRetirementDeduction ? (
-                    "会社退職金は、会社退職金単体の控除内に収まる目安です。同じ年にDC/iDeCoも受け取る場合は、次の合算控除額で改めて確認します。"
-                  ) : (
-                    "会社退職金は、会社退職金単体の控除額を超える目安です。同じ年にDC/iDeCoも受け取る場合は、次の合算控除額で課税対象の目安を確認します。"
-                  )}
-                  <span className="block mt-1 font-semibold text-amber-800">
-                    ※ 過去の退職金等で使わなかった控除枠を、次回の退職金やDCの計算に持ち越せるわけではありません。それぞれの退職所得控除は、各受取時の条件に応じて独立して、または合算調整されて適用されます。
-                  </span>
-                </p>
-              </div>
-
-              {/* Section 2: DC/iDeCoを同じ年に一時金で受け取る場合 */}
-              <div className="bg-white p-5 rounded-xl border border-slate-200 space-y-4">
-                <h3 className="text-sm font-bold text-slate-800 flex items-center space-x-1.5 border-b pb-2">
-                  <span>2. {results.lumpSumScenario.sameYearReceipt ? '同じ年に一時金で受け取る場合' : '受取年を分けて一時金で受け取る場合'} (目安)</span>
-                </h3>
-                
-                <div className="space-y-2 text-xs">
-                  <div className="flex justify-between py-1.5 border-b border-slate-100">
-                    <span className="text-slate-500">会社退職金</span>
-                    <span className="font-bold text-slate-800">{inputs.companyRetirementEstimate.toLocaleString()}万円</span>
-                  </div>
-                  <div className="flex justify-between py-1.5 border-b border-slate-100">
-                    <span className="text-slate-500">DC/iDeCo一時金</span>
-                    <span className="font-bold text-slate-800">{results.dcIdecoTotal.toLocaleString()}万円</span>
-                  </div>
-                  <div className="flex justify-between py-2 border-b border-slate-100 bg-slate-50 px-2 rounded">
-                    <span className="text-slate-700 font-bold">合計</span>
-                    <span className="font-bold text-slate-900">{(inputs.companyRetirementEstimate + results.dcIdecoTotal).toLocaleString()}万円</span>
-                  </div>
-                  {results.lumpSumScenario.sameYearReceipt ? (
-                    <>
-                      <div className="flex justify-between py-1.5 border-b border-slate-100">
-                        <span className="text-slate-500">重複調整前の合算控除額</span>
-                        <span className="font-bold text-slate-800">{results.combinedOriginalDeduction.toLocaleString()}万円</span>
-                      </div>
-                      <div className="flex justify-between py-1.5 border-b border-slate-100">
-                        <span className="text-slate-500">過去一時金との重複で差し引かれる額</span>
-                        <span className="font-bold text-red-600">
-                          {results.combinedReductionAmount > 0 ? `-${results.combinedReductionAmount.toLocaleString()}万円` : '0万円'}
-                        </span>
-                      </div>
-                      <div className="flex justify-between py-1.5 border-b border-slate-100">
-                        <span className="text-slate-500">退職所得控除 (合算・重複調整後)</span>
-                        <span className="font-bold text-slate-800">{results.lumpSumScenario.deductionLimit.toLocaleString()}万円</span>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <div className="flex justify-between py-1.5 border-b border-slate-100">
-                        <span className="text-slate-500">会社退職金の調整後控除額</span>
-                        <span className="font-bold text-slate-800">{results.lumpSumScenario.companyDeductionLimit.toLocaleString()}万円</span>
-                      </div>
-                      <div className="flex justify-between py-1.5 border-b border-slate-100">
-                        <span className="text-slate-500">DC/iDeCo一時金の調整後控除額</span>
-                        <span className="font-bold text-slate-800">{results.lumpSumScenario.dcIdecoDeductionLimit.toLocaleString()}万円</span>
-                      </div>
-                    </>
-                  )}
-                  
-                  {(() => {
-                    const sumLumpSum = inputs.companyRetirementEstimate + results.dcIdecoTotal;
-                    const excess = Math.max(0, sumLumpSum - results.lumpSumScenario.deductionLimit);
-                    const taxable = Math.max(0, excess * 0.5);
-                    return (
-                      <>
-                        <div className={`flex justify-between py-2 border-b border-slate-100 px-2 rounded ${excess > 0 ? 'bg-amber-50 text-amber-900 font-bold' : 'bg-blue-50 text-blue-900'}`}>
-                          <span>控除を超える額</span>
-                          <span className="font-bold">{excess.toLocaleString()}万円</span>
-                        </div>
-                        <div className="flex justify-between py-2.5 border-b border-slate-200 px-2 rounded bg-blue-50/50 font-bold">
-                          <span className="text-blue-900">退職所得の課税対象目安</span>
-                          <span className="text-sm font-bold text-blue-900">{taxable.toLocaleString()}万円</span>
-                        </div>
-                        
-                        <div className="mt-2.5 bg-slate-50 p-3 rounded-lg text-[10px] text-slate-500 space-y-1 font-mono">
-                          <div>【計算式】</div>
-                          <div>
-                            {results.lumpSumScenario.sameYearReceipt
-                              ? `${sumLumpSum.toLocaleString()}万円 - ${results.lumpSumScenario.deductionLimit.toLocaleString()}万円 = ${excess.toLocaleString()}万円`
-                              : `会社退職金の超過額 ${Math.max(0, inputs.companyRetirementEstimate - results.lumpSumScenario.companyDeductionLimit).toLocaleString()}万円 + DC/iDeCoの超過額 ${Math.max(0, results.dcIdecoTotal - results.lumpSumScenario.dcIdecoDeductionLimit).toLocaleString()}万円 = ${excess.toLocaleString()}万円`}
-                          </div>
-                          {excess > 0 && (
-                            <div>
-                              {excess.toLocaleString()}万円 × 1/2 = {taxable.toLocaleString()}万円
-                            </div>
-                          )}
-                        </div>
-                      </>
-                    );
-                  })()}
-                </div>
-              </div>
-
-              {/* Section 3: 一時金・年金の配分例 */}
-              <div className="bg-white p-5 rounded-xl border border-slate-200 space-y-4">
-                <h3 className="text-sm font-bold text-slate-800 flex items-center space-x-1.5 border-b pb-2">
-                  <span>3. 一時金・年金の配分例 (目安)</span>
-                </h3>
-                
-                <div className="space-y-2 text-xs">
-                  <div className="flex justify-between py-1.5 border-b border-slate-100">
-                    <span className="text-slate-500">DC/iDeCo合計</span>
-                    <span className="font-bold text-slate-800">{results.dcIdecoTotal.toLocaleString()}万円</span>
-                  </div>
-                  <div className="flex justify-between py-1.5 border-b border-slate-100">
-                    <span className="text-slate-500">一時金にする部分</span>
-                    <span className="font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded">
-                      {results.hybridScenario.lumpSumAmount.toLocaleString()}万円
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-1.5 border-b border-slate-100">
-                    <span className="text-slate-500">年金にする部分</span>
-                    <span className="font-bold text-slate-800">
-                      {(results.dcIdecoTotal - results.hybridScenario.lumpSumAmount).toLocaleString()}万円
-                    </span>
-                  </div>
-                  
-                  {(() => {
-                    const remainingLimit = results.lumpSumScenario.sameYearReceipt
-                      ? Math.max(0, results.combinedAdjustedDeduction - inputs.companyRetirementEstimate)
-                      : results.dcIdecoAdjustedDeduction;
-                    return (
-                      <div className="mt-2.5 bg-slate-50 p-3 rounded-lg text-[10px] text-slate-500 space-y-1 font-mono">
-                        <div>【計算式】</div>
-                        <div>
-                          DC/iDeCo合計 {results.dcIdecoTotal.toLocaleString()}万円 - {results.lumpSumScenario.sameYearReceipt ? '同年受取の控除残額' : 'DC一時金の調整後控除額'} {remainingLimit.toLocaleString()}万円 = 年金部分 {(results.dcIdecoTotal - results.hybridScenario.lumpSumAmount).toLocaleString()}万円
-                        </div>
-                      </div>
-                    );
-                  })()}
-                  <p className="text-[10px] text-slate-500 mt-2 leading-relaxed">
-                    {results.lumpSumScenario.sameYearReceipt ? '同年受取の控除残額' : 'DC一時金の調整後控除額'}に収まる部分を一時金、超える部分を年金として分ける比較例です。
-                  </p>
-                </div>
-              </div>
-
-              {/* Section 4: 任意プランとの関係 */}
-              <div className="bg-white p-5 rounded-xl border border-slate-200 space-y-4">
-                <h3 className="text-sm font-bold text-slate-800 flex items-center space-x-1.5 border-b pb-2">
-                  <span>4. 任意プランとの関係 (目安)</span>
-                </h3>
-                
-                <div className="space-y-2 text-xs">
-                  <div className="flex justify-between py-1.5 border-b border-slate-100">
-                    <span className="text-slate-500">任意プランの一時金額</span>
-                    <span className="font-bold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded">{customLumpSum.toLocaleString()}万円</span>
-                  </div>
-                  <div className="flex justify-between py-1.5 border-b border-slate-100">
-                    <span className="text-slate-500">{results.lumpSumScenario.sameYearReceipt ? '同年受取の控除残額' : 'DC一時金の調整後控除額'}</span>
-                    <span className="font-bold text-slate-800">
-                      {(results.lumpSumScenario.sameYearReceipt
-                        ? Math.max(0, results.combinedAdjustedDeduction - inputs.companyRetirementEstimate)
-                        : results.dcIdecoAdjustedDeduction
-                      ).toLocaleString()}万円
-                    </span>
-                  </div>
-                  
-                  {(() => {
-                    const remainingDeduction = results.lumpSumScenario.sameYearReceipt
-                      ? Math.max(0, results.combinedAdjustedDeduction - inputs.companyRetirementEstimate)
-                      : results.dcIdecoAdjustedDeduction;
-                    const isExcess = customLumpSum > remainingDeduction;
-                    const diff = isExcess ? customLumpSum - remainingDeduction : remainingDeduction - customLumpSum;
-                    return (
-                      <>
-                        <div className={`flex justify-between py-2 border-b border-slate-100 px-2 rounded ${isExcess ? 'bg-amber-50 text-amber-900 font-bold' : 'bg-blue-50 text-blue-900'}`}>
-                          <span>{isExcess ? '控除を超える部分' : '控除枠との差額'}</span>
-                          <span>{diff.toLocaleString()}万円{isExcess ? '' : '余り'}</span>
-                        </div>
-                      </>
-                    );
-                  })()}
-                  <p className="text-[10px] text-slate-500 mt-2 leading-relaxed">
-                    任意プランの一時金額を変えると、控除枠内に収まるかどうかも変わります。
-                  </p>
-                </div>
-              </div>
-
-              {/* Section 5: 過去の一時金・重なり期間の確認 */}
-              <div className="bg-slate-100/60 p-4 rounded-xl border border-slate-200 space-y-2 text-[11px] text-slate-600">
-                <div className="font-bold text-slate-700 mb-1">【確認ポイント】</div>
-                <p className="leading-relaxed">
-                  • DC/iDeCo一時金を先に受け取り、その後に会社退職金を受け取る場合、2026年1月1日以後の受取は10年ルールが関係する場合があります。
-                </p>
-                <p className="leading-relaxed">
-                  • 会社退職金を先に受け取り、その後にDC/iDeCo一時金を受け取る場合は、19年ルールが関係する場合があります。
-                </p>
-                <p className="leading-relaxed">
-                  • 制度改正前後の扱いに関する確認や、過去の一時金がある場合は支払通知書や源泉徴収票を確認してください。
-                </p>
-              </div>
-
-
-
-              {/* Section 6: FP説明メモ */}
-              <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-5 animate-fadeIn" id="fp-explanation-memo">
-                <div className="border-b border-slate-200 pb-3">
-                  <h3 className="text-sm font-bold text-slate-800 flex items-center space-x-2">
-                    <ReceiptText className="h-4 w-4 text-[#2F6FED]" />
-                    <span>FP説明メモ</span>
-                  </h3>
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    入力前提から控除・課税の計算過程、重複期間の調整状況を整理した、受取プランの解説メモです。
-                  </p>
-                </div>
-
-                {/* 1. 入力前提の確認 */}
-                <div className="space-y-2">
-                  <h4 className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
-                    <span className="inline-block h-1.5 w-1.5 rounded-full bg-blue-700"></span>
-                    <span>1. 入力前提の確認</span>
-                  </h4>
-                  <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 text-xs text-slate-700 space-y-2">
-                    <p className="leading-relaxed">
-                      • <span className="font-semibold text-slate-800">会社退職金:</span> 現職入社年月「<span className="font-bold text-blue-700 bg-blue-50 px-1 rounded">{inputs.joinedYearMonth || '要確認'}</span>」から会社退職金受取年月（想定: <span className="font-bold text-blue-700">{(() => {
-                        const [birthY, birthM] = (inputs.birthYearMonth || '').split('-').map(Number);
-                        if (!isNaN(birthY) && !isNaN(birthM)) {
-                          const retireY = birthY + inputs.companyRetirementAge;
-                          return `${retireY}年${String(birthM).padStart(2, '0')}月`;
-                        }
-                        return '要確認';
-                      })()}</span>）までの勤続期間（想定勤続: <span className="font-bold text-blue-700 bg-blue-50 px-1 rounded">{serviceYears !== undefined ? `${serviceYears}年` : '要確認'}</span>）を前提とし、額面 <span className="font-bold text-blue-700">{inputs.companyRetirementEstimate ? `${inputs.companyRetirementEstimate.toLocaleString()}万円` : '0万円'}</span>（受取想定年齢: <span className="font-bold text-blue-700">{inputs.companyRetirementAge}歳</span>）として確認します。
-                    </p>
-                    <p className="leading-relaxed">
-                      • <span className="font-semibold text-slate-800">DC / iDeCo:</span> 現職入社年月ではなく、通算加入期間「<span className="font-bold text-indigo-700 bg-indigo-50 px-1 rounded">{inputs.dcJoinedYearMonth || inputs.joinedYearMonth || '要確認'}</span> 〜 <span className="font-bold text-indigo-700 bg-indigo-50 px-1 rounded">{inputs.dcJoinedEndYearMonth || '要確認'}</span>」（<span className="font-bold text-indigo-700">{dcServiceYears}年</span>）で重複調整前の控除額を計算します。受取年月は別に、想定 <span className="font-bold text-indigo-700">{(() => {
-                        const [birthY, birthM] = (inputs.birthYearMonth || '').split('-').map(Number);
-                        if (!isNaN(birthY) && !isNaN(birthM)) {
-                          const receiptY = birthY + inputs.dcIdecoReceiptAge;
-                          return `${receiptY}年${String(birthM).padStart(2, '0')}月`;
-                        }
-                        return '要確認';
-                      })()}</span>（<span className="font-bold text-indigo-700">{inputs.dcIdecoReceiptAge}歳</span>）、総額 <span className="font-bold text-indigo-700">{results.dcIdecoTotal ? `${results.dcIdecoTotal.toLocaleString()}万円` : '0万円'}</span>として確認します。加入終了後に受取を待つ期間は、通算加入期間へ加えていません。
-                    </p>
-                    <p className="leading-relaxed rounded-md border border-blue-100 bg-blue-50/60 p-2.5">
-                      • <span className="font-semibold text-slate-800">受取時期比較:</span> 会社退職時点の比較基準残高
-                      <span className="font-bold text-blue-700"> {timingBaseBalance.toLocaleString()}万円</span>、
-                      継続掛金は月額
-                      <span className="font-bold text-blue-700"> {timingMonthlyContribution.toLocaleString()}万円</span>
-                      （{Math.round(timingMonthlyContribution * 10000).toLocaleString()}円）、
-                      想定運用率は年率
-                      <span className="font-bold text-blue-700"> {timingAnnualReturn}%</span>
-                      です。同じ受取年齢で退職時に拠出を終える場合と比較し、控除額と概算税額の差を表示しています。
-                    </p>
-                    {dcContributionImpact.additionalServiceYears > 0 && (
-                      <p className="leading-relaxed rounded-md border border-blue-100 bg-blue-50/60 p-2.5">
-                        • <span className="font-semibold text-slate-800">退職後の掛金拠出:</span> 会社退職時で積立を終える場合より通算加入期間が
-                        <span className="font-bold text-blue-700"> {dcContributionImpact.additionalServiceYears}年</span> 長い設定です。
-                        重複調整前の控除額は
-                        <span className="font-bold text-blue-700"> +{dcContributionImpact.originalDeductionIncrease.toLocaleString()}万円</span>、
-                        重複期間調整後に今回使えるDC控除額は
-                        <span className="font-bold text-blue-700"> +{dcContributionImpact.adjustedDeductionIncrease.toLocaleString()}万円</span>
-                        となる計算です。
-                      </p>
-                    )}
-                    <p className="leading-relaxed">
-                      • <span className="font-semibold text-slate-800">過去の一時金履歴:</span>{' '}
-                      {inputs.hasPastLumpSum === 'no' ? (
-                        <span className="text-slate-500 font-medium">登録はありません。</span>
-                      ) : inputs.hasPastLumpSum === 'unknown' ? (
-                        <span className="text-amber-700 font-bold bg-amber-50 px-1 rounded">不明（詳細な履歴を確認後に整理します）</span>
-                      ) : inputs.pastLumpSums && inputs.pastLumpSums.length > 0 ? (
-                        <span className="text-slate-700">以下の通り登録されています：</span>
-                      ) : (
-                        <span className="text-amber-700 font-bold bg-amber-50 px-1 rounded">あり（詳細な登録は未設定のため要確認）</span>
-                      )}
-                    </p>
-                    {inputs.hasPastLumpSum === 'yes' && inputs.pastLumpSums && inputs.pastLumpSums.length > 0 && (
-                      <div className="mt-1.5 space-y-1.5">
-                        {inputs.pastLumpSums.map((item) => (
-                          <div key={item.id} className="ml-3 pl-2.5 border-l-2 border-slate-300 py-0.5 text-[11px] text-slate-600 animate-fadeIn">
-                            - <span className="font-bold text-slate-700">{item.name || '過去退職金等'}</span>: <span className="font-bold text-amber-700">{item.receiveYearMonth ? `${item.receiveYearMonth.split('-')[0]}年${item.receiveYearMonth.split('-')[1]}月` : '受取月要確認'}</span>受取 / 金額 <span className="font-bold text-amber-700">{item.amount ? `${item.amount.toLocaleString()}万円` : '0万円'}</span> / 対象となった期間 (<span className="font-semibold text-slate-600">{item.joinStart ? `${item.joinStart.split('-')[0]}年${item.joinStart.split('-')[1]}月` : '要確認'}</span> 〜 <span className="font-semibold text-slate-600">{item.joinEnd ? `${item.joinEnd.split('-')[0]}年${item.joinEnd.split('-')[1]}月` : '要確認'}</span>)
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {/* 2. 退職所得控除の計算過程 */}
-                <div className="space-y-2">
-                  <h4 className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
-                    <span className="inline-block h-1.5 w-1.5 rounded-full bg-blue-700"></span>
-                    <span>2. 退職所得控除の計算過程</span>
-                  </h4>
-                  <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 text-xs text-slate-700 space-y-2.5">
-                    <p className="leading-relaxed">
-                      • <span className="font-semibold text-slate-800">会社退職金側の控除額:</span>{' '}
-                      勤続年数 <span className="font-bold text-blue-700 bg-blue-50 px-1 rounded">{serviceYears}年</span> に基づく控除額は{' '}
-                      <span className="font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded text-sm">{results.companyOriginalDeduction.toLocaleString()}万円</span> です。
-                      {results.companyReductionAmount > 0 && (
-                        <span>（過去退職金等との重複期間調整により、実際の控除額は <strong className="text-red-600 font-bold bg-red-50 px-1 rounded">{results.companyRetirementDeduction.toLocaleString()}万円</strong> に減少します）</span>
-                      )}
-                    </p>
-                    <p className="leading-relaxed">
-                      • <span className="font-semibold text-slate-800">DC / iDeCo側の控除額:</span>{' '}
-                      通算加入期間 <span className="font-bold text-indigo-700 bg-indigo-50 px-1 rounded">{dcServiceYears}年</span> に基づく重複調整前の控除額は{' '}
-                      <span className="font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded text-sm">{results.dcIdecoOriginalDeduction.toLocaleString()}万円</span> です。
-                      {results.dcIdecoReductionAmount > 0 && (
-                        <span>（重複期間調整により、実際の控除額は <strong className="text-red-600 font-bold bg-red-50 px-1 rounded">{results.dcIdecoAdjustedDeduction.toLocaleString()}万円</strong> に減少します）</span>
-                      )}
-                    </p>
-                    {dcContributionImpact.additionalServiceYears > 0 && (
-                      <p className="leading-relaxed text-slate-600">
-                        • 会社退職時に掛金拠出を終える条件では、重複調整前
-                        <span className="font-bold text-slate-800"> {dcContributionImpact.retirementEndOriginalDeduction.toLocaleString()}万円</span>、
-                        調整後
-                        <span className="font-bold text-slate-800"> {dcContributionImpact.retirementEndAdjustedDeduction.toLocaleString()}万円</span>
-                        です。現在の加入終了年月まで拠出を続ける条件では、重複調整前
-                        <span className="font-bold text-indigo-700"> {dcContributionImpact.currentOriginalDeduction.toLocaleString()}万円</span>、
-                        調整後
-                        <span className="font-bold text-indigo-700"> {dcContributionImpact.currentAdjustedDeduction.toLocaleString()}万円</span>
-                        として比較できます。
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                {/* 3. 重複期間調整の見方 */}
-                <div className="space-y-2">
-                  <h4 className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
-                    <span className="inline-block h-1.5 w-1.5 rounded-full bg-blue-700"></span>
-                    <span>3. 重複期間調整の見方</span>
-                  </h4>
-                  <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 text-xs text-slate-700 space-y-2">
-                    {(() => {
-                      const diffYears = Math.abs(inputs.companyRetirementAge - inputs.dcIdecoReceiptAge);
-                      const isCompanyFirst = inputs.companyRetirementAge < inputs.dcIdecoReceiptAge;
-                      const isDcFirst = inputs.companyRetirementAge > inputs.dcIdecoReceiptAge;
-                      const isSameYear = inputs.companyRetirementAge === inputs.dcIdecoReceiptAge;
-
-                      return (
-                        <>
-                          <p className="leading-relaxed font-semibold text-slate-800">
-                            【受取時期の間隔：{isSameYear ? <span className="font-bold text-blue-700">同年受取</span> : <span className="font-bold text-indigo-700 bg-indigo-50 px-1 rounded">{diffYears}年あけるプラン</span>}】
-                          </p>
-                          {isCompanyFirst && (
-                            <p className="leading-relaxed">
-                              会社退職金を先に受け取り（<span className="font-bold text-blue-700">{inputs.companyRetirementAge}歳</span>）、その後DC/iDeCo一時金を受け取る（<span className="font-bold text-indigo-700">{inputs.dcIdecoReceiptAge}歳</span>）計画です。
-                              この受取時期の差は <span className="font-bold text-indigo-700 bg-indigo-50 px-1 rounded">{diffYears}年</span> です。会社退職金を先に受け取る場合は、
-                              <span className="font-semibold text-slate-800">「19年ルール」</span>の確認対象として扱います。
-                            </p>
-                          )}
-                          {isDcFirst && (
-                            <p className="leading-relaxed">
-                              DC/iDeCo一時金を先に受け取り（<span className="font-bold text-indigo-700">{inputs.dcIdecoReceiptAge}歳</span>）、その後会社退職金を受け取る（<span className="font-bold text-blue-700">{inputs.companyRetirementAge}歳</span>）計画です。
-                              この受取時期の差は <span className="font-bold text-indigo-700 bg-indigo-50 px-1 rounded">{diffYears}年</span> です。DC/iDeCo一時金を先に受け取る場合は、
-                              <span className="font-semibold text-slate-800">「10年ルール」</span>（2026年1月1日以後の受取分）の確認対象として扱います。
-                            </p>
-                          )}
-                          {isSameYear && (
-                            <p className="leading-relaxed">
-                              会社退職金とDC/iDeCo一時金を同じ年（<span className="font-bold text-blue-700">{inputs.companyRetirementAge}歳</span>）に受け取る計画です。
-                              同年受領の扱いに基づき、加入・勤続期間の和集合をもとに算出した合算控除枠が適用されます。
-                            </p>
-                          )}
-                        </>
-                      );
-                    })()}
-
-                    {results.companyReductionAmount > 0 || results.dcIdecoReductionAmount > 0 ? (
-                      <p className="leading-relaxed">
-                        • 先に受け取る一時金または登録した過去の一時金と、後に受け取る退職金・DC/iDeCoの加入・勤続期間が重なっています。重複期間（<span className="font-bold text-red-600 bg-red-50 px-1 rounded">{results.pastLumpSumAnalysis.overlapYears || results.dcIdecoPastLumpSumAnalysis.overlapYears || 0}年</span>）に対応する控除額（会社退職金分で <span className="font-bold text-red-600">-{results.companyReductionAmount.toLocaleString()}万円</span>、DC/iDeCo分で <span className="font-bold text-red-600">-{results.dcIdecoReductionAmount.toLocaleString()}万円</span>）を差し引いています。
-                      </p>
-                    ) : (
-                      <p className="leading-relaxed text-slate-500 font-medium">
-                        • 現在の受取時期の間隔（または期間登録）においては、重複部分に対応する控除額の差し引きは発生していません。
-                      </p>
-                    )}
-
-                    {[...results.pastLumpSumAnalysis.details, ...results.dcIdecoPastLumpSumAnalysis.details]
-                      .filter((detail, index, all) =>
-                        detail.usedAmountBasedPeriod
-                        && detail.adjustmentRule !== 'none'
-                        && all.findIndex((item) => item.id === detail.id) === index
-                      )
-                      .map((detail) => (
-                        <p key={detail.id} className="leading-relaxed rounded-md border border-blue-100 bg-blue-50/60 p-2.5">
-                          • <span className="font-semibold text-slate-800">{detail.name}</span>は、受取額が当時の退職所得控除額を下回る入力です。
-                          そのため、受取額から求める計算上の期間（<span className="font-bold text-blue-700">{detail.effectivePastYears}年</span>）を、
-                          登録した期間の初日から数えて重複期間を整理しています。
-                        </p>
-                      ))}
-                    
-                    <p className="leading-relaxed text-[11px] text-slate-500 pt-1 border-t border-slate-200/60">
-                      ※ 過去の退職金で使わなかった控除枠がそのまま次回へ持ち越されるわけではありません。過去の勤続期間と今回の加入期間が重なるかを確認し、重複している期間に対応する控除額を調整します。
-                    </p>
-                  </div>
-                </div>
-
-                {/* 4. 税額につながる部分 */}
-                <div className="space-y-2">
-                  <h4 className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
-                    <span className="inline-block h-1.5 w-1.5 rounded-full bg-blue-700"></span>
-                    <span>4. 税額につながる部分</span>
-                  </h4>
-                  <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 text-xs text-slate-700 space-y-2">
-                    <p className="leading-relaxed font-semibold">
-                      【DC / iDeCo一時金受領時の課税退職所得計算（目安）】
-                    </p>
-                    {(() => {
-                      const total = results.dcIdecoTotal;
-                      const adjustedDeduction = results.lumpSumScenario.sameYearReceipt
-                        ? Math.max(0, results.combinedAdjustedDeduction - inputs.companyRetirementEstimate)
-                        : results.dcIdecoAdjustedDeduction;
-                      const excess = Math.max(0, total - adjustedDeduction);
-                      const taxable = excess * 0.5;
-
-                      if (excess === 0) {
-                        return (
-                          <div className="bg-white p-3 rounded-lg border border-slate-200 font-mono text-[11px] shadow-sm">
-                            式： (額面 <span className="font-bold text-indigo-700">{total.toLocaleString()}万円</span> − 調整後控除額 <span className="font-bold text-indigo-700">{adjustedDeduction.toLocaleString()}万円</span>) ＝ 0万円 以下
-                            <br />
-                            <span className="text-emerald-700 font-bold">⇒ 課税退職所得の目安：0円（控除枠内に収まります）</span>
-                          </div>
-                        );
-                      } else {
-                        return (
-                          <div className="bg-white p-3 rounded-lg border border-slate-200 font-mono text-[11px] space-y-1 shadow-sm">
-                            <div>式： (額面 <span className="font-bold text-indigo-700">{total.toLocaleString()}万円</span> − 調整後控除額 <span className="font-bold text-indigo-700">{adjustedDeduction.toLocaleString()}万円</span>) × 1/2</div>
-                            <div>＝ <span className="font-bold text-indigo-700">{excess.toLocaleString()}万円</span> × 1/2</div>
-                            <div className="text-blue-900 font-bold">⇒ 課税退職所得の目安：<span className="font-bold text-blue-700 bg-blue-50 px-1 rounded">{taxable.toLocaleString()}万円</span></div>
-                          </div>
-                        );
-                      }
-                    })()}
-                    <p className="leading-relaxed text-[11px] text-slate-500">
-                      この課税退職所得をもとに所得税等や住民税が計算され、それらが差し引かれて最終的な手取り見込額の目安に繋がります（本ツールに示される数値はあくまで概算・目安であり、実際の税額と異なる場合があります）。
-                    </p>
-                  </div>
-                </div>
-
-                {/* 5. COMPASSナビゲーター */}
-                <div className="space-y-2">
-                  <h4 className="text-xs font-bold text-slate-800 flex items-center space-x-1.5">
-                    <span className="inline-block h-1.5 w-1.5 rounded-full bg-blue-700"></span>
-                    <span>5. COMPASSナビゲーター</span>
-                  </h4>
-                  <div className="bg-blue-50/50 p-3.5 rounded-xl border border-blue-200 text-xs text-slate-700 space-y-2.5">
-                    <div className="flex items-start space-x-2">
-                      <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
-                      <p className="leading-relaxed">
-                        DC/iDeCoは通算加入期間で見ると控除額が大きく見えますが、過去の退職金と同じ期間を二重に控除へ使わないように調整します。そのため、今回使える控除額は通算加入期間だけで見た金額より小さく表示される場合があります。
-                      </p>
-                    </div>
-
-                    {dcContributionImpact.additionalServiceYears > 0 && (
-                      <div className="flex items-start space-x-2 border-t border-slate-200/50 pt-2.5">
-                        <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
-                        <p className="leading-relaxed">
-                          会社退職後も掛金拠出を続ける設定は加入年数へ反映しています。一方、掛金を止めて受取だけを待つ期間は加入年数へ加えていません。面談では「いつまで積み立てるか」と「いつ受け取るか」を分けて確認します。
-                        </p>
-                      </div>
-                    )}
-
-                    {results.companyReductionAmount > 0 && (
-                      <div className="flex items-start space-x-2 border-t border-slate-200/50 pt-2.5">
-                        <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
-                        <p className="leading-relaxed">
-                          今回は会社退職金の退職所得控除額が、過去退職金等との重複により{' '}
-                          <span className="font-bold text-red-600 bg-red-50 px-1 rounded">{results.companyReductionAmount.toLocaleString()}万円</span> 減少しています。支払通知書等で過去の加入期間や受取時期を再確認することをご検討ください。
-                        </p>
-                      </div>
-                    )}
-
-                    {results.dcIdecoReductionAmount > 0 && (
-                      <div className="flex items-start space-x-2 border-t border-slate-200/50 pt-2.5">
-                        <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
-                        <p className="leading-relaxed">
-                          今回はDC/iDeCo一時金の退職所得控除額が、過去退職金等との重複により{' '}
-                          <span className="font-bold text-red-600 bg-red-50 px-1 rounded">{results.dcIdecoReductionAmount.toLocaleString()}万円</span> 減少しています。受取時期比較で19年ルールの確認対象が続くかを確認し、必要資金の時期や運用期間と合わせて整理します。
-                        </p>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
+          {activeTab === 'deduction' && <div className="space-y-4">
+            <label className="block text-xs font-bold text-slate-700">説明するプラン<select className="ml-2 rounded border border-slate-300 p-2" value={breakdownScenario} onChange={e => setBreakdownScenario(e.target.value)}>
+              <option value="lump">全額一時金</option><option value="pension">DC全額年金（会社退職金の内訳）</option><option value="hybrid">配分例</option><option value="custom">任意プラン</option>
+            </select></label>
+            <CalculationBreakdown plan={calculateRetirementTaxPlan(inputs, breakdownScenario === 'pension' ? 0 : breakdownScenario === 'hybrid' ? results.hybridScenario.lumpSumAmount : breakdownScenario === 'custom' ? customLumpSum : results.dcIdecoTotal)} title={breakdownScenario === 'pension' ? 'DC全額年金・会社退職金' : breakdownScenario === 'hybrid' ? '配分例' : breakdownScenario === 'custom' ? '任意プラン' : '全額一時金'} />
+          </div>}
 
           {/* ==================== 3. 計算根拠 (Calculation Premise & Logic) ==================== */}
           {activeTab === 'assumptions' && (
@@ -2656,6 +1913,7 @@ export default function RetirementDcCompass({
             </div>
           )}
 
+          </>}
         </div>
 
       </div>

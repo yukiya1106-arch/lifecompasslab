@@ -8,6 +8,7 @@ export interface PastLumpSum {
   name: string; // 名称 (例：前職退職金、前職企業年金、iDeCo一時金)
   receiveYearMonth: string; // 受取年月 (YYYY-MM)
   amount: number; // 受取額 (万円)
+  paidTax?: number; // 同年既受取分の所得税等＋住民税（万円）。未入力は推計。
   joinStart: string; // 勤続・加入開始年月 (YYYY-MM)
   joinEnd: string; // 勤続・加入終了年月 (YYYY-MM)
   type: 'companyRetirement' | 'corporatePension' | 'corporateDc' | 'ideco' | 'mutualAid' | 'other'; // 種類
@@ -16,6 +17,7 @@ export interface PastLumpSum {
 export interface PastLumpSumAnalysis {
   hasImpact: boolean; // 調整対象かつ重複ありかどうか
   overlapYears: number; // 重複年数
+  overlapMonths?: number;
   originalDeduction: number; // 調整前の退職所得控除額 (万円)
   adjustedDeduction: number; // 調整後の退職所得控除額 (万円)
   reductionAmount: number; // 控除額の減少分 (万円)
@@ -28,10 +30,22 @@ export interface PastLumpSumAnalysis {
     adjustmentRule: 'general-5-year' | 'dc-first-10-year' | 'dc-current-20-year' | 'none';
     effectivePastYears: number;
     usedAmountBasedPeriod: boolean;
+    receiveYearMonth?: string;
+    amount?: number;
+    originalPeriod?: { start: string; end: string }[];
+    effectivePeriod?: string;
+    overlapMonths?: number;
+    ruleLabel?: string;
+    reason?: string;
   }[];
 }
 
 export interface CompassInputs {
+  dcContributionProfile?: import('./utils/dcPolicy').DcContributionProfile;
+  companyServiceEndYearMonth?: string;
+  companyReceiptYearMonth?: string;
+  dcReceiptYearMonth?: string;
+  dcServicePeriods?: { start: string; end: string }[];
   // --- まずはここだけ入力 ---
   birthYearMonth: string; // YYYY-MM
   joinedYearMonth: string; // YYYY-MM
@@ -68,6 +82,8 @@ export interface CompassInputs {
 }
 
 export interface DcTimingComparisonResult {
+  servicePeriods?: { start: string; end: string }[];
+  contributionNotes?: string[];
   receiptAge: number;
   yearsAfterCompanyRetirement: number;
   contributionEndAge: number;
@@ -172,6 +188,8 @@ export interface HybridScenarioResult {
 }
 
 export interface CompassResults {
+  taxPlan: import('./utils/retirementTax').RetirementTaxPlan;
+  combinedPastLumpSumAnalysis: PastLumpSumAnalysis;
   // 退職所得控除
   retirementDeduction: number; // 万円 (合算・調整後、または共通の控除額)
   companyRetirementDeduction: number; // 万円 (会社退職金用の退職所得控除額)
@@ -207,6 +225,7 @@ export interface CompassResults {
 }
 
 export interface AppSharedData {
+  retirementCompassInputs?: CompassInputs;
   birthYearMonth?: string;           // 生年月 (YYYY-MM)
   currentAge?: number;              // 現在年齢 (歳)
   retirementAge?: number;           // 退職予定年齢 (歳)

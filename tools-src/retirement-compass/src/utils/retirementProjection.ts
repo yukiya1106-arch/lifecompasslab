@@ -1,6 +1,9 @@
+import type { CompassInputs } from '../types';
+import { calculateRetirementTaxPlan } from './retirementTax';
 export type DcProjectionType = 'lump' | 'annuity' | 'both' | 'undecided';
 
 export interface RetirementProjectionInputs {
+  retirementCompassInputs?: CompassInputs;
   currentAge: number;
   retirementAge: number;
   workUntilAge: number;
@@ -120,13 +123,19 @@ export function calculateAnnualIncome(
   let dcIncome = 0;
   let otherIncome = 0;
   const memoParts: string[] = [];
+  const imported = inputs.retirementCompassInputs;
+  const birthYear = Number(imported?.birthYearMonth.slice(0, 4));
+  const companyPaymentAge = imported?.companyReceiptYearMonth && inputs.retirementAge === imported.companyRetirementAge
+    ? Number(imported.companyReceiptYearMonth.slice(0, 4)) - birthYear : inputs.retirementAge;
+  const dcPaymentAge = imported?.dcReceiptYearMonth && dcScenario.startAge === imported.dcIdecoReceiptAge
+    ? Number(imported.dcReceiptYearMonth.slice(0, 4)) - birthYear : dcScenario.startAge;
 
   if (age >= inputs.retirementAge && age < inputs.workUntilAge) {
     salaryIncome = inputs.reemploymentIncome;
     memoParts.push('再雇用収入');
   }
 
-  const retirementLumpSum = age === inputs.retirementAge
+  let retirementLumpSum = age === companyPaymentAge
     ? inputs.retirementLumpSum
     : 0;
   if (retirementLumpSum > 0) memoParts.push('退職金受給');
@@ -165,23 +174,45 @@ export function calculateAnnualIncome(
   }
 
   if (dcScenario.type === 'lump') {
-    if (age === dcScenario.startAge) {
+    if (age === dcPaymentAge) {
       dcIncome = inputs.dcBalance;
       memoParts.push('DC一時金受領');
     }
   } else if (dcScenario.type === 'annuity' || dcScenario.type === 'undecided') {
-    if (age >= dcScenario.startAge && age < dcScenario.startAge + 10) {
+    if (age >= dcPaymentAge && age < dcPaymentAge + 10) {
       dcIncome = inputs.dcBalance / 10;
-      if (age === dcScenario.startAge) memoParts.push('DC年金受給開始');
+      if (age === dcPaymentAge) memoParts.push('DC年金受給開始');
     }
   } else if (dcScenario.type === 'both') {
-    if (age === dcScenario.startAge) {
+    if (age === dcPaymentAge) {
       dcIncome += inputs.dcBalance * 0.5;
       memoParts.push('DC一時金受領（50%）');
     }
-    if (age >= dcScenario.startAge && age < dcScenario.startAge + 10) {
+    if (age >= dcPaymentAge && age < dcPaymentAge + 10) {
       dcIncome += (inputs.dcBalance * 0.5) / 10;
-      if (age === dcScenario.startAge) memoParts.push('DC年金受給開始（50%）');
+      if (age === dcPaymentAge) memoParts.push('DC年金受給開始（50%）');
+    }
+  }
+
+  if (inputs.retirementCompassInputs) {
+    const source = inputs.retirementCompassInputs;
+    const changedRetirement = inputs.retirementAge !== source.companyRetirementAge;
+    const changedDc = dcScenario.startAge !== source.dcIdecoReceiptAge;
+    const plan = calculateRetirementTaxPlan({ ...source,
+      companyRetirementAge: inputs.retirementAge,
+      companyRetirementEstimate: inputs.retirementLumpSum,
+      companyServiceEndYearMonth: changedRetirement ? undefined : source.companyServiceEndYearMonth,
+      companyReceiptYearMonth: changedRetirement ? undefined : source.companyReceiptYearMonth,
+      dcIdecoReceiptAge: dcScenario.startAge,
+      dcReceiptYearMonth: changedDc ? undefined : source.dcReceiptYearMonth,
+    }, dcScenario.type === 'lump' ? inputs.dcBalance : dcScenario.type === 'both' ? inputs.dcBalance * .5 : 0);
+    if (age === companyPaymentAge) {
+      retirementLumpSum = Math.max(0, retirementLumpSum - plan.companyTax);
+      if (inputs.retirementLumpSum > 0) memoParts.push('退職金の履歴・控除調整後の税額を反映');
+    }
+    if (age === dcPaymentAge && (dcScenario.type === 'lump' || dcScenario.type === 'both')) {
+      dcIncome = Math.max(0, dcIncome - plan.dcTax);
+      memoParts.push('DC一時金の履歴・控除調整後の税額を反映');
     }
   }
 

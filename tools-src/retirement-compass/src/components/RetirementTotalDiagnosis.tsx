@@ -103,6 +103,7 @@ export default function RetirementTotalDiagnosis({
       otherAmount: 100,
     };
     if (sharedData) {
+      base.retirementCompassInputs = sharedData.retirementCompassInputs;
       if (sharedData.currentAge !== undefined) {
         base.currentAge = sharedData.currentAge;
       }
@@ -708,7 +709,7 @@ export default function RetirementTotalDiagnosis({
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1.5 flex justify-between items-center">
                       <span className="flex items-center">
-                        <span>退職金の見込額（一時金・手取り概算）</span>
+                        <span>{inputs.retirementCompassInputs ? '退職金の見込額（額面・税額は別途計算）' : '退職金の見込額（一時金・手取り概算）'}</span>
                         {renderSharedReflectedLabel('retirementLumpSum')}
                       </span>
                       <span className="text-slate-500 font-bold font-mono text-[11px]">
@@ -1790,6 +1791,7 @@ export default function RetirementTotalDiagnosis({
               </div>
             </div>
 
+            {inputs.retirementCompassInputs && <p className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs text-blue-900">退職金・DC画面の履歴と加入期間を引き継ぎ、一時金は控除調整・税引き後で反映しています。過去の受取額は収入として再加算しません。年金・給与等は従来の概算です。年齢を変更すると受取年月は生年月から再推定します。</p>}
             {/* 5. 年齢別キャッシュフロー表 */}
             <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
               <div className="bg-slate-50/55 px-5 py-4 border-b border-slate-100 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">

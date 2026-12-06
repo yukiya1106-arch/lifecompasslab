@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { defaultDcProfile } from './dcPolicy';
 import { CompassInputs, PastLumpSum } from '../types';
 import {
   analyzePastLumpSums,
@@ -17,6 +18,7 @@ import {
 
 function createInputs(overrides: Partial<CompassInputs> = {}): CompassInputs {
   return {
+    dcContributionProfile: { ...defaultDcProfile, category: 'employee', employmentEndAge: 70, basicPensionStartAge: 75 },
     birthYearMonth: '1961-07',
     joinedYearMonth: '2014-04',
     dcJoinedYearMonth: '1979-04',

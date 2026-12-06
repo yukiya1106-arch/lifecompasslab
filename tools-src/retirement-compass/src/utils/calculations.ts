@@ -1,3 +1,7 @@
+import { defaultDcProfile, getDcContributionPolicy, allowedMonthlyContribution } from './dcPolicy';
+import { monthValue, monthLabel, compactPeriods } from './retirementTax';
+import { basicRetirementDeduction } from './retirementRules';
+import { analyzeReceiptHistory, calculateRetirementTaxPlan, currentReceipts, receiptDates, receiptPeriods, periodMonths, type RetirementTaxPlan } from './retirementTax';
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
@@ -80,12 +84,7 @@ export function resolveDcJoinEndYearMonth(inputs: CompassInputs): string {
  * @param years 勤続年数
  */
 export function calculateRetirementDeduction(years: number): number {
-  const roundedYears = Math.max(1, Math.ceil(years));
-  if (roundedYears <= 20) {
-    return 40 * roundedYears; // 40万円 × 勤続年数
-  } else {
-    return 800 + 70 * (roundedYears - 20); // 800万円 + 70万円 × (勤続年数 - 20年)
-  }
+  return basicRetirementDeduction(years);
 }
 
 /**
@@ -709,455 +708,106 @@ function calculateAgeAtYearMonth(birthYearMonth: string, targetYearMonth: string
  * 過去の一時金受取履歴の分析・勤続期間の重複調整
  */
 export function analyzePastLumpSums(
-  inputs: CompassInputs,
-  originalDeduction: number,
-  serviceYears: number,
-  targetJoinStart?: string,
-  targetReceiptAge?: number,
+  inputs: CompassInputs, originalDeduction: number, serviceYears: number,
+  targetJoinStart?: string, targetReceiptAge?: number,
   currentLumpSumKind: CurrentLumpSumKind = 'companyRetirement',
-  additionalPastLumpSums: PastLumpSum[] = [],
-  targetServiceEndYearMonth?: string
+  additionalPastLumpSums: PastLumpSum[] = [], targetServiceEndYearMonth?: string
 ): PastLumpSumAnalysis {
-  const registeredPastLumpSums = inputs.hasPastLumpSum === 'yes' ? (inputs.pastLumpSums || []) : [];
-  const matchedPastLumpSums = [...registeredPastLumpSums, ...additionalPastLumpSums];
-
-  const defaultAnalysis: PastLumpSumAnalysis = {
-    hasImpact: false,
-    overlapYears: 0,
-    originalDeduction,
-    adjustedDeduction: originalDeduction,
-    reductionAmount: 0,
-    statusMessage: '過去の一時金受取履歴はありません。通常の退職所得控除額をもとに計算しています。',
-    details: [],
-  };
-
-  if (inputs.hasPastLumpSum === 'no' && additionalPastLumpSums.length === 0) {
-    return defaultAnalysis;
-  }
-
-  if (inputs.hasPastLumpSum === 'unknown' && additionalPastLumpSums.length === 0) {
-    return {
-      ...defaultAnalysis,
-      statusMessage: '過去の退職金・企業年金・DC/iDeCo一時金の受取履歴が不明です。退職所得の源泉徴収票や退職金の支給明細を確認すると、より実態に近い試算ができます。過去の一時金受取から今回の受取までの期間や、勤続期間の重複状況によって、退職所得控除額が変わる可能性があります。',
-    };
-  }
-
-  if (inputs.hasPastLumpSum === 'yes' && matchedPastLumpSums.length === 0) {
-    return {
-      ...defaultAnalysis,
-      statusMessage: '過去の一時金履歴に「ある」が選択されていますが、まだ具体的な履歴が追加されていません。左側の「過去の一時金を追加」フォームに内容を入力し、「+ 一時金を追加」ボタンを押して登録してください。登録された内容をもとに重複期間の有無や退職所得控除の調整を確認します。',
-    };
-  }
-
-  if (matchedPastLumpSums.length === 0) {
-    return defaultAnalysis;
-  }
-
-  const joinStart = targetJoinStart || inputs.joinedYearMonth;
-  const receiptAge = targetReceiptAge !== undefined ? targetReceiptAge : inputs.companyRetirementAge;
-
-  // 今回の退職年月の算出
-  const [birthY, birthM] = (inputs.birthYearMonth || '1966-01').split('-').map(Number);
-  const retireY = birthY + receiptAge;
-  const retireM = birthM;
-  const receiptYearMonth = `${retireY}-${String(retireM).padStart(2, '0')}`;
-  const serviceEndYearMonth = targetServiceEndYearMonth || receiptYearMonth;
-
-  const retireVal = getYearMonthValue(serviceEndYearMonth);
-  const joinVal = getYearMonthValue(joinStart);
-  const targetReceiptYear = retireY;
-
-  const overlapMonthsSet = new Set<number>();
-  let hasRuleMatch = false;
-  let hasSameYearReceipt = false;
-
-  const details = matchedPastLumpSums.map((item) => {
-    const recVal = getYearMonthValue(item.receiveYearMonth);
-    const [pastReceiptYear] = (item.receiveYearMonth || '').split('-').map(Number);
-    const yearDifference = targetReceiptYear - pastReceiptYear;
-
-    const isPastDc = item.type === 'corporateDc' || item.type === 'ideco';
-    const isPastDcPost2026 = isPastDc && pastReceiptYear >= 2026;
-    let adjustmentRule: PastLumpSumAnalysis['details'][number]['adjustmentRule'] = 'none';
-
-    if (yearDifference === 0) {
-      hasSameYearReceipt = true;
-    } else if (yearDifference > 0) {
-      if (currentLumpSumKind === 'dcIdeco' || currentLumpSumKind === 'combined') {
-        if (yearDifference <= 19) {
-          adjustmentRule = 'dc-current-20-year';
-        }
-      } else if (isPastDcPost2026 && yearDifference <= 9) {
-        adjustmentRule = 'dc-first-10-year';
-      } else if (yearDifference <= 4) {
-        adjustmentRule = 'general-5-year';
-      }
-    }
-
-    const jsVal = getYearMonthValue(item.joinStart);
-    const jeVal = getYearMonthValue(item.joinEnd);
-    const pastServiceMonths = Math.max(0, jeVal - jsVal);
-    const pastServiceYears = Math.max(1, Math.ceil(pastServiceMonths / 12));
-    const pastOriginalDeduction = calculateRetirementDeduction(pastServiceYears);
-    const usedAmountBasedPeriod = item.amount >= 0 && item.amount < pastOriginalDeduction;
-
-    let effectivePastYears = pastServiceYears;
-    let effectivePastEnd = jeVal;
-
-    if (usedAmountBasedPeriod) {
-      effectivePastYears = item.amount <= 800
-        ? Math.floor(item.amount / 40)
-        : Math.floor((item.amount - 800) / 70 + 20);
-      effectivePastEnd = effectivePastYears > 0
-        ? Math.min(jeVal, jsVal + effectivePastYears * 12 - 1)
-        : jsVal - 1;
-    }
-
-    let itemOverlapYears = 0;
-    if (adjustmentRule !== 'none' && jsVal && jeVal) {
-      hasRuleMatch = true;
-      const overlapStart = Math.max(jsVal, joinVal);
-      const overlapEnd = Math.min(effectivePastEnd, retireVal - 1);
-      const overlapMonths = overlapEnd - overlapStart;
-
-      if (overlapMonths >= 0) {
-        for (let m = overlapStart; m <= overlapEnd; m++) {
-          overlapMonthsSet.add(m);
-        }
-        itemOverlapYears = Math.floor((overlapMonths + 1) / 12);
-      }
-    }
-
-    return {
-      id: item.id,
-      name: item.name || '過去の一時金',
-      overlapYears: itemOverlapYears,
-      isWithin19Years: adjustmentRule !== 'none',
-      adjustmentRule,
-      effectivePastYears,
-      usedAmountBasedPeriod,
-    };
-  });
-
-  const overlapYears = Math.floor(overlapMonthsSet.size / 12);
-  const overlapDeduction = overlapYears > 0 ? calculateRetirementDeduction(overlapYears) : 0;
-  const adjustedDeduction = Math.max(0, originalDeduction - overlapDeduction);
-  const reductionAmount = originalDeduction - adjustedDeduction;
-
-  let statusMessage = '';
-  let hasImpact = false;
-  const includesCurrentPlanReceipt = matchedPastLumpSums.some((item) => item.id.startsWith('__current-'));
-
-  if (overlapYears > 0) {
-    hasImpact = true;
-    statusMessage = `${includesCurrentPlanReceipt ? '今回先に受け取る一時金' : '登録した過去の一時金'}と、後に受け取る退職金・DC/iDeCo一時金の対象期間が重なるため、退職所得控除額を ${originalDeduction.toLocaleString()}万円 から ${adjustedDeduction.toLocaleString()}万円 に（${reductionAmount.toLocaleString()}万円 減少）調整して概算しています。`;
-  } else {
-    if (!hasRuleMatch) {
-      statusMessage = '過去の一時金は入力されていますが、受取時期がかなり前であるため、現在の条件では大きな調整は見込んでいません。通常の退職所得控除額をもとに概算しています。';
-    } else {
-      statusMessage = '入力された過去の一時金と、今回の受取予定との間に大きな勤続期間の重なりは見当たりません。現在の入力内容では、通常の退職所得控除額をもとに概算しています。';
-    }
-  }
-
-  if (details.some((detail) => detail.usedAmountBasedPeriod && detail.adjustmentRule !== 'none')) {
-    statusMessage += ' 先に受け取る一時金額が、その一時金に対応する退職所得控除額を下回る場合は、支給額から求める計算上の期間を使って重複期間を整理しています。控除枠の残額を持ち越す計算ではありません。';
-  }
-
-  if (hasSameYearReceipt) {
-    statusMessage += ' 同じ年に受け取る一時金は、過去年分の調整とは別に、その年分として合算して確認する必要があります。';
-  }
-
-  if (inputs.hasPastLumpSum === 'unknown') {
-    statusMessage += ' これとは別に、過去の一時金履歴が不明と入力されているため、支払通知書や源泉徴収票を確認してください。';
-  }
-
-  return {
-    hasImpact,
-    overlapYears,
-    originalDeduction,
-    adjustedDeduction,
-    reductionAmount,
-    statusMessage,
-    details,
-  };
+  const dates = receiptDates(inputs);
+  const [year, month] = inputs.birthYearMonth.split('-').map(Number);
+  const target = targetReceiptAge === undefined ? dates.company
+    : String(year + targetReceiptAge) + '-' + String(month).padStart(2, '0');
+  const history = [...(inputs.hasPastLumpSum === 'yes' ? inputs.pastLumpSums : []), ...additionalPastLumpSums];
+  return analyzeReceiptHistory([{ start: targetJoinStart || inputs.joinedYearMonth, end: targetServiceEndYearMonth || target }],
+    target, currentLumpSumKind !== 'companyRetirement', history, originalDeduction);
 }
 
 /**
  * 総合シミュレーションの実行エントリー
  */
-export function runCompassCalculation(inputs: CompassInputs): CompassResults {
-  const companyServiceYears = calculateServiceYears(inputs.joinedYearMonth, inputs.birthYearMonth, inputs.companyRetirementAge);
-  const companyOriginalDeduction = calculateRetirementDeduction(companyServiceYears);
-  const dcJoinStart = inputs.dcJoinedYearMonth || inputs.joinedYearMonth;
-  const dcIdecoTotal = calculateDcIdecoExpectedTotal(inputs.corporateDcEstimate, inputs.idecoEstimate);
-  const [birthY, birthM] = (inputs.birthYearMonth || '1966-01').split('-').map(Number);
-  const receiptMonth = String(birthM).padStart(2, '0');
-  const companyReceiptYearMonth = `${birthY + inputs.companyRetirementAge}-${receiptMonth}`;
-  const dcReceiptYearMonth = `${birthY + inputs.dcIdecoReceiptAge}-${receiptMonth}`;
-  const configuredDcJoinEnd = resolveDcJoinEndYearMonth(inputs);
-  const dcJoinEnd = getYearMonthValue(configuredDcJoinEnd) > getYearMonthValue(dcReceiptYearMonth)
-    ? dcReceiptYearMonth
-    : configuredDcJoinEnd;
-  const dcServiceYears = calculateServiceYearsBetween(dcJoinStart, dcJoinEnd);
-  const dcIdecoOriginalDeduction = calculateRetirementDeduction(dcServiceYears);
-  const isSameYearReceipt = inputs.companyRetirementAge === inputs.dcIdecoReceiptAge;
-  const isCompanyFirst = inputs.companyRetirementAge < inputs.dcIdecoReceiptAge;
-  const isDcFirst = inputs.dcIdecoReceiptAge < inputs.companyRetirementAge;
-
-  const currentCompanyReceipt: PastLumpSum = {
-    id: '__current-company-retirement__',
-    name: '今回の会社退職金',
-    receiveYearMonth: companyReceiptYearMonth,
-    amount: inputs.companyRetirementEstimate,
-    joinStart: inputs.joinedYearMonth,
-    joinEnd: companyReceiptYearMonth,
-    type: 'companyRetirement',
-  };
-  const currentDcReceipt = (amount: number): PastLumpSum => ({
-    id: '__current-dc-ideco__',
-    name: '今回のDC/iDeCo一時金',
-    receiveYearMonth: dcReceiptYearMonth,
-    amount,
-    joinStart: dcJoinStart,
-    joinEnd: dcJoinEnd,
-    type: 'corporateDc',
-  });
-
-  const companyExternalPastAnalysis = analyzePastLumpSums(
-    inputs,
-    companyOriginalDeduction,
-    companyServiceYears,
-    inputs.joinedYearMonth,
-    inputs.companyRetirementAge,
-    'companyRetirement'
-  );
-  const dcExternalPastAnalysis = analyzePastLumpSums(
-    inputs,
-    dcIdecoOriginalDeduction,
-    dcServiceYears,
-    dcJoinStart,
-    inputs.dcIdecoReceiptAge,
-    'dcIdeco',
-    [],
-    dcJoinEnd
-  );
-
-  // 今回の2つの一時金を別年に受け取る場合、先の受取を後の控除調整へ含める。
-  const pastLumpSumAnalysis = isDcFirst
-    ? analyzePastLumpSums(
-        inputs,
-        companyOriginalDeduction,
-        companyServiceYears,
-        inputs.joinedYearMonth,
-        inputs.companyRetirementAge,
-        'companyRetirement',
-        [currentDcReceipt(dcIdecoTotal)]
-      )
-    : companyExternalPastAnalysis;
-  const dcIdecoPastLumpSumAnalysis = isCompanyFirst
-    ? analyzePastLumpSums(
-        inputs,
-        dcIdecoOriginalDeduction,
-        dcServiceYears,
-        dcJoinStart,
-        inputs.dcIdecoReceiptAge,
-        'dcIdeco',
-        [currentCompanyReceipt],
-        dcJoinEnd
-      )
-    : dcExternalPastAnalysis;
-
-  const companyRetirementDeduction = pastLumpSumAnalysis.adjustedDeduction;
-  const companyReductionAmount = pastLumpSumAnalysis.reductionAmount;
-  const dcIdecoAdjustedDeduction = dcIdecoPastLumpSumAnalysis.adjustedDeduction;
-  const dcIdecoReductionAmount = dcIdecoPastLumpSumAnalysis.reductionAmount;
-
-  // 同年一時金受取（合算）時に適用される「合算控除額」の計算
-  // 会社退職金の勤続期間と、DC/iDeCoの加入期間の和集合（重複しない合計期間）の月数に基づく
-  const compJoinVal = getYearMonthValue(inputs.joinedYearMonth);
-  const compRetireVal = getYearMonthValue(`${birthY + inputs.companyRetirementAge}-${String(birthM).padStart(2, '0')}`);
-  const dcJoinVal = getYearMonthValue(dcJoinStart);
-  const dcEndVal = getYearMonthValue(dcJoinEnd);
-
-  const combinedMonthsSet = new Set<number>();
-  for (let m = compJoinVal; m < compRetireVal; m++) {
-    combinedMonthsSet.add(m);
-  }
-  for (let m = dcJoinVal; m < dcEndVal; m++) {
-    combinedMonthsSet.add(m);
-  }
-
-  const combinedMonths = combinedMonthsSet.size;
-  const combinedYears = Math.max(1, Math.ceil(combinedMonths / 12));
-  const combinedOriginalDeduction = calculateRetirementDeduction(combinedYears);
-  
-  // 合算控除額に対する過去の一時金重複調整
-  const combinedJoinStart = compJoinVal < dcJoinVal ? inputs.joinedYearMonth : dcJoinStart;
-  const combinedReceiptAge = Math.max(inputs.companyRetirementAge, inputs.dcIdecoReceiptAge);
-  const combinedServiceEndYearMonth = compRetireVal >= dcEndVal
-    ? companyReceiptYearMonth
-    : dcJoinEnd;
-  const combinedPastLumpSumAnalysis = analyzePastLumpSums(
-    inputs,
-    combinedOriginalDeduction,
-    combinedYears,
-    combinedJoinStart,
-    combinedReceiptAge,
-    'combined',
-    [],
-    combinedServiceEndYearMonth
-  );
-  const combinedAdjustedDeduction = combinedPastLumpSumAnalysis.adjustedDeduction;
-  const combinedReductionAmount = combinedPastLumpSumAnalysis.reductionAmount;
-
-  const companyRet = inputs.companyRetirementEstimate;
-  const status = calculateCompanyRetirementStatus(companyRet, companyRetirementDeduction);
-
-  const lumpSumScenario = calculateLumpSumScenario(
-    companyRet,
-    dcIdecoTotal,
-    isSameYearReceipt ? combinedAdjustedDeduction : companyRetirementDeduction + dcIdecoAdjustedDeduction,
-    {
-      sameYearReceipt: isSameYearReceipt,
-      companyDeductionLimit: companyRetirementDeduction,
-      dcIdecoDeductionLimit: dcIdecoAdjustedDeduction,
-    }
-  );
-  const pensionScenario = calculatePensionScenario(
-    companyRet,
-    dcIdecoTotal,
-    companyExternalPastAnalysis.adjustedDeduction,
-    inputs.publicPensionEstimate,
-    inputs.dcIdecoReceiptAge
-  );
-
-  const provisionalHybridLumpSum = isSameYearReceipt
-    ? Math.min(dcIdecoTotal, Math.max(0, combinedAdjustedDeduction - companyRet))
-    : Math.min(dcIdecoTotal, dcIdecoAdjustedDeduction);
-  const hybridCompanyDeduction = isDcFirst && provisionalHybridLumpSum > 0
-    ? analyzePastLumpSums(
-        inputs,
-        companyOriginalDeduction,
-        companyServiceYears,
-        inputs.joinedYearMonth,
-        inputs.companyRetirementAge,
-        'companyRetirement',
-        [currentDcReceipt(provisionalHybridLumpSum)]
-      ).adjustedDeduction
-    : companyExternalPastAnalysis.adjustedDeduction;
-  const hybridScenario = calculateHybridScenario(
-    companyRet,
-    dcIdecoTotal,
-    combinedAdjustedDeduction,
-    inputs.publicPensionEstimate,
-    inputs.dcIdecoReceiptAge,
-    {
-      sameYearReceipt: isSameYearReceipt,
-      companyDeductionLimit: hybridCompanyDeduction,
-      dcIdecoDeductionLimit: dcIdecoAdjustedDeduction,
-    }
-  );
-
-  const { summaryTitle, summaryText, keyPoints } = buildResultSummary(
-    inputs,
-    companyRetirementDeduction,
-    combinedAdjustedDeduction,
-    dcIdecoTotal,
-    dcIdecoAdjustedDeduction
-  );
-
-  // 重複調整により控除が減少している場合、確認項目を挿入
-  if (pastLumpSumAnalysis.hasImpact) {
-    const source = pastLumpSumAnalysis.details.some((detail) => detail.id.startsWith('__current-'))
-      ? '先に受け取る今回のDC/iDeCo一時金'
-      : '登録した過去の一時金';
-    keyPoints.unshift(`${source}との期間の重なり（${pastLumpSumAnalysis.overlapYears}年）により、会社退職金の退職所得控除額を ${companyOriginalDeduction.toLocaleString()}万円 から ${companyRetirementDeduction.toLocaleString()}万円 に（${companyReductionAmount.toLocaleString()}万円 減少）調整しています。`);
-  }
-  if (dcIdecoPastLumpSumAnalysis.hasImpact) {
-    const source = dcIdecoPastLumpSumAnalysis.details.some((detail) => detail.id.startsWith('__current-'))
-      ? '先に受け取る今回の会社退職金'
-      : '登録した過去の一時金';
-    keyPoints.push(`${source}との期間の重なり（${dcIdecoPastLumpSumAnalysis.overlapYears}年）により、DC/iDeCoの退職所得控除額を ${dcIdecoOriginalDeduction.toLocaleString()}万円 から ${dcIdecoAdjustedDeduction.toLocaleString()}万円 に（${dcIdecoReductionAmount.toLocaleString()}万円 減少）調整しています。`);
-  }
-
-  return {
-    retirementDeduction: companyRetirementDeduction, // 互換性のための基本値
-    companyRetirementDeduction,
-    dcIdecoDeduction: dcIdecoAdjustedDeduction, // 調整後のDC控除を返す
-    companyOriginalDeduction,
-    companyReductionAmount,
-    dcIdecoOriginalDeduction,
-    dcIdecoAdjustedDeduction,
-    dcIdecoReductionAmount,
-    combinedOriginalDeduction,
-    combinedAdjustedDeduction,
-    combinedReductionAmount,
-    pastLumpSumAnalysis,
-    dcIdecoPastLumpSumAnalysis,
-    isCompanyRetirementExcess: status.isCompanyRetirementExcess,
-    companyRetirementExcessAmount: status.companyRetirementExcessAmount,
-    companyRetirementWithinLimit: status.companyRetirementWithinLimit,
-    dcIdecoTotal,
-    summaryTitle,
-    summaryText,
-    keyPoints: keyPoints.slice(0, 3),
-    lumpSumScenario,
-    pensionScenario,
-    hybridScenario,
+function applyPlanToHybrid(scenario: HybridScenarioResult, plan: RetirementTaxPlan, inputs: CompassInputs): HybridScenarioResult {
+  const netDc = Math.max(0, scenario.lumpSumAmount - plan.dcTax);
+  const netCompany = Math.max(0, inputs.companyRetirementEstimate - plan.companyTax);
+  return { ...scenario,
+    taxableIncome: plan.years.reduce((sum, y) => sum + y.taxableIncome, 0),
+    estimatedTaxLumpSum: plan.estimatedTax, netLumpSumAmount: netDc,
+    companyRetirementTax: plan.companyTax, companyRetirementNet: netCompany,
+    firstYearNetTotal: netDc + scenario.netPensionAmountAnnual,
+    cumulativeNetTotal: netDc + scenario.netPensionAmountAnnual * 10,
+    firstYearNetWithCompanyRetirement: plan.netAmount + scenario.netPensionAmountAnnual,
+    cumulativeNetWithCompanyRetirement: plan.netAmount + scenario.netPensionAmountAnnual * 10,
+    memo: scenario.memo + ' 一時金の税額は登録履歴を含めて受取年ごとに計算しています。',
   };
 }
 
-export function calculateCustomCompassScenario(
-  inputs: CompassInputs,
-  results: CompassResults,
-  customLumpSumAmount: number
-): HybridScenarioResult {
-  const sameYearReceipt = inputs.companyRetirementAge === inputs.dcIdecoReceiptAge;
-  let companyDeductionLimit = results.companyRetirementDeduction;
+export function runCompassCalculation(inputs: CompassInputs): CompassResults {
+  const dcIdecoTotal = calculateDcIdecoExpectedTotal(inputs.corporateDcEstimate, inputs.idecoEstimate);
+  const dates = receiptDates(inputs);
+  const allCurrent = currentReceipts({ ...inputs, companyRetirementEstimate: Math.max(1, inputs.companyRetirementEstimate) }, Math.max(1, dcIdecoTotal));
+  const company = allCurrent.find(r => r.current === 'company')!;
+  const dc = allCurrent.find(r => r.current === 'dc')!;
+  const history = inputs.hasPastLumpSum === 'yes' ? inputs.pastLumpSums : [];
+  const companyOriginalDeduction = basicRetirementDeduction(Math.ceil(periodMonths(receiptPeriods(company)).size / 12));
+  const dcIdecoOriginalDeduction = basicRetirementDeduction(Math.ceil(periodMonths(receiptPeriods(dc)).size / 12));
+  const sameYear = dates.company.slice(0, 4) === dates.dc.slice(0, 4);
+  const taxPlan = calculateRetirementTaxPlan(inputs, dcIdecoTotal);
+  const companyYear = taxPlan.years.find(y => y.year === Number(dates.company.slice(0, 4)));
+  const dcYear = taxPlan.years.find(y => y.year === Number(dates.dc.slice(0, 4)));
+  const companyAnalysis = companyYear?.analysis || analyzeReceiptHistory(receiptPeriods(company), dates.company, false, history);
+  const dcAnalysis = dcYear?.analysis || analyzeReceiptHistory(receiptPeriods(dc), dates.dc, true, history);
+  const combinedPeriods = currentReceipts(inputs, dcIdecoTotal).flatMap(receiptPeriods);
+  const combinedAnalysis = sameYear && (companyYear || dcYear)
+    ? (companyYear || dcYear)!.analysis
+    : analyzeReceiptHistory(combinedPeriods, dates.company > dates.dc ? dates.company : dates.dc, dcIdecoTotal > 0, history);
+  const companyRetirementDeduction = companyAnalysis.adjustedDeduction;
+  const dcIdecoAdjustedDeduction = dcAnalysis.adjustedDeduction;
+  const combinedAdjustedDeduction = combinedAnalysis.adjustedDeduction;
+  const status = calculateCompanyRetirementStatus(inputs.companyRetirementEstimate, companyRetirementDeduction);
+  const lumpSumScenario = calculateLumpSumScenario(inputs.companyRetirementEstimate, dcIdecoTotal,
+    sameYear ? combinedAdjustedDeduction : companyRetirementDeduction + dcIdecoAdjustedDeduction,
+    { sameYearReceipt: sameYear, companyDeductionLimit: companyRetirementDeduction, dcIdecoDeductionLimit: dcIdecoAdjustedDeduction });
+  Object.assign(lumpSumScenario, { estimatedTax: taxPlan.estimatedTax, netAmount: taxPlan.netAmount,
+    taxableIncome: taxPlan.years.reduce((sum, y) => sum + y.taxableIncome, 0),
+    companyTaxableIncome: sameYear ? 0 : companyYear?.taxableIncome || 0,
+    dcIdecoTaxableIncome: sameYear ? 0 : dcYear?.taxableIncome || 0,
+    memo: '登録した既受取分も含めて、受取年ごとに控除と税額を計算します。今回の手取りに過去の受取額は加えません。内訳は「計算の過程」で確認できます。',
+  });
+  const pensionPlan = calculateRetirementTaxPlan(inputs, 0);
+  const pensionScenario = calculatePensionScenario(inputs.companyRetirementEstimate, dcIdecoTotal,
+    pensionPlan.years[0]?.analysis.adjustedDeduction || companyOriginalDeduction, inputs.publicPensionEstimate, inputs.dcIdecoReceiptAge);
+  pensionScenario.companyRetirementTax = pensionPlan.companyTax;
+  pensionScenario.companyRetirementNet = Math.max(0, inputs.companyRetirementEstimate - pensionPlan.companyTax);
+  pensionScenario.cumulativeNetWithCompanyRetirement = pensionScenario.companyRetirementNet + pensionScenario.totalNetPayout;
+  const dcYearOtherAmount = (dcYear?.priorSameYearAmount || 0) + (sameYear ? inputs.companyRetirementEstimate : 0);
+  const hybridAmount = Math.min(dcIdecoTotal, Math.max(0, dcIdecoAdjustedDeduction - dcYearOtherAmount));
+  const hybridBase = calculateCustomScenario(inputs.companyRetirementEstimate, dcIdecoTotal, combinedAdjustedDeduction,
+    inputs.publicPensionEstimate, inputs.dcIdecoReceiptAge, hybridAmount,
+    { sameYearReceipt: sameYear, companyDeductionLimit: companyRetirementDeduction, dcIdecoDeductionLimit: dcIdecoAdjustedDeduction });
+  const hybridScenario = applyPlanToHybrid(hybridBase, calculateRetirementTaxPlan(inputs, hybridAmount), inputs);
+  hybridScenario.memo = '全額一時金時の調整後控除を基にした配分例です。配分後の税額はその金額で再計算しています。最適配分を保証するものではありません。';
+  const summary = {
+    summaryTitle: '受取年ごとの計算で手取りを比較しましょう',
+    summaryText: '全額一時金では、今回の概算税額は ' + taxPlan.estimatedTax.toLocaleString() + '万円、手取りは ' + taxPlan.netAmount.toLocaleString() + '万円です。',
+    keyPoints: taxPlan.years.map(y => y.year + '年分：基本控除 ' + y.analysis.originalDeduction + '万円 − 重複調整 ' + y.analysis.reductionAmount + '万円 ＝ ' + y.analysis.adjustedDeduction + '万円。今回の税額 ' + y.taxOnCurrent + '万円。'),
+  };
+  return { ...status, ...summary, taxPlan,
+    retirementDeduction: companyRetirementDeduction, companyRetirementDeduction,
+    companyOriginalDeduction: companyAnalysis.originalDeduction, companyReductionAmount: companyAnalysis.reductionAmount,
+    dcIdecoDeduction: dcIdecoAdjustedDeduction, dcIdecoOriginalDeduction: dcAnalysis.originalDeduction,
+    dcIdecoAdjustedDeduction, dcIdecoReductionAmount: dcAnalysis.reductionAmount,
+    combinedOriginalDeduction: combinedAnalysis.originalDeduction, combinedAdjustedDeduction,
+    combinedReductionAmount: combinedAnalysis.reductionAmount, combinedPastLumpSumAnalysis: combinedAnalysis,
+    pastLumpSumAnalysis: companyAnalysis, dcIdecoPastLumpSumAnalysis: dcAnalysis,
+    dcIdecoTotal, lumpSumScenario, pensionScenario, hybridScenario };
+}
 
-  if (inputs.dcIdecoReceiptAge < inputs.companyRetirementAge && customLumpSumAmount > 0) {
-    const [birthY, birthM] = (inputs.birthYearMonth || '1966-01').split('-').map(Number);
-    const dcJoinStart = inputs.dcJoinedYearMonth || inputs.joinedYearMonth;
-    const dcReceiptYearMonth = `${birthY + inputs.dcIdecoReceiptAge}-${String(birthM).padStart(2, '0')}`;
-    const dcJoinEnd = resolveDcJoinEndYearMonth(inputs);
-    const currentDcReceipt: PastLumpSum = {
-      id: '__custom-dc-ideco__',
-      name: '今回のDC/iDeCo一時金',
-      receiveYearMonth: dcReceiptYearMonth,
-      amount: Math.max(0, Math.min(results.dcIdecoTotal, customLumpSumAmount)),
-      joinStart: dcJoinStart,
-      joinEnd: dcJoinEnd,
-      type: 'corporateDc',
-    };
-    const companyServiceYears = calculateServiceYears(
-      inputs.joinedYearMonth,
-      inputs.birthYearMonth,
-      inputs.companyRetirementAge
-    );
-    companyDeductionLimit = analyzePastLumpSums(
-      inputs,
-      results.companyOriginalDeduction,
-      companyServiceYears,
-      inputs.joinedYearMonth,
-      inputs.companyRetirementAge,
-      'companyRetirement',
-      [currentDcReceipt]
-    ).adjustedDeduction;
-  }
-
-  return calculateCustomScenario(
-    inputs.companyRetirementEstimate,
-    results.dcIdecoTotal,
-    results.combinedAdjustedDeduction,
-    inputs.publicPensionEstimate,
-    inputs.dcIdecoReceiptAge,
-    customLumpSumAmount,
-    {
-      sameYearReceipt,
-      companyDeductionLimit,
-      dcIdecoDeductionLimit: results.dcIdecoAdjustedDeduction,
-    }
-  );
+export function calculateCustomCompassScenario(inputs: CompassInputs, results: CompassResults, customLumpSumAmount: number): HybridScenarioResult {
+  const amount = Math.max(0, Math.min(results.dcIdecoTotal, customLumpSumAmount));
+  const dates = receiptDates(inputs);
+  const base = calculateCustomScenario(inputs.companyRetirementEstimate, results.dcIdecoTotal, results.combinedAdjustedDeduction,
+    inputs.publicPensionEstimate, inputs.dcIdecoReceiptAge, amount,
+    { sameYearReceipt: dates.company.slice(0, 4) === dates.dc.slice(0, 4), companyDeductionLimit: results.companyRetirementDeduction, dcIdecoDeductionLimit: results.dcIdecoAdjustedDeduction });
+  return applyPlanToHybrid(base, calculateRetirementTaxPlan(inputs, amount), inputs);
 }
 
 /**
@@ -1201,7 +851,9 @@ export function calculateDcTimingComparison(
     : 1;
   const [birthY, birthM] = (inputs.birthYearMonth || '').split('-').map(Number);
   const dcJoinStart = inputs.dcJoinedYearMonth || inputs.joinedYearMonth;
-  const companyRetirementEndYearMonth = `${birthY + inputs.companyRetirementAge}-${String(birthM).padStart(2, '0')}`;
+  const companyRetirementEndYearMonth = receiptDates(inputs).companyEnd;
+  const baseMonth = monthValue(companyRetirementEndYearMonth);
+  const birthMonth = monthValue(inputs.birthYearMonth);
   const retirementEndServiceYears = calculateServiceYearsBetween(
     dcJoinStart,
     companyRetirementEndYearMonth
@@ -1219,40 +871,67 @@ export function calculateDcTimingComparison(
     contributionEndAge: number;
     additionalContributionYears: number;
     additionalContributions: number;
+    contributionNotes: string[];
     projectedTotal: number;
     serviceYears: number;
   } => {
-    const contributionEndAge = continueContributions && safeMonthlyContribution > 0
+    let contributionEndAge = continueContributions && safeMonthlyContribution > 0
       ? Math.min(receiptAge, 70)
       : inputs.companyRetirementAge;
-    const additionalContributionYears = Math.max(
+    let additionalContributionYears = Math.max(
       0,
       contributionEndAge - inputs.companyRetirementAge
     );
     const monthsToReceipt = Math.max(
       0,
-      Math.round((receiptAge - inputs.companyRetirementAge) * 12)
+      Math.round(birthMonth + receiptAge * 12 - baseMonth)
     );
     const contributionMonths = Math.max(
       0,
-      Math.round(additionalContributionYears * 12)
+      continueContributions ? Math.max(0, Math.round(birthMonth + Math.min(receiptAge, 70) * 12 - baseMonth)) : 0
     );
     let projectedTotal = baseDcTotal;
+    let actualContributionTotal = 0;
+    let lastContributionMonth = -1;
+    const contributionNotes = new Set<string>();
+    const actualContributionPeriods: { start: string; end: string }[] = [];
+    let profile = { ...(inputs.dcContributionProfile || defaultDcProfile) };
 
     for (let month = 0; month < monthsToReceipt; month += 1) {
       projectedTotal *= 1 + monthlyRate;
       if (month < contributionMonths) {
-        projectedTotal += safeMonthlyContribution;
+        let contribution = safeMonthlyContribution;
+        if (profile) {
+          const ym = monthLabel(monthValue(companyRetirementEndYearMonth) + month);
+          if (inputs.hasPastLumpSum === 'yes' && inputs.pastLumpSums.some(p => p.type === 'ideco' && p.amount > 0 && p.receiveYearMonth <= ym)) profile.alreadyReceivedIdeco = true;
+          const policy = getDcContributionPolicy(ym, inputs.birthYearMonth, profile);
+          contribution = allowedMonthlyContribution(safeMonthlyContribution, policy);
+          if (contribution !== safeMonthlyContribution) contributionNotes.add(policy.reason + '（上限 ' + policy.limit + '万円/月）');
+          if (contribution > 0) profile.hasContinuationHistory = true;
+        }
+        projectedTotal += contribution;
+        actualContributionTotal += contribution;
+        if (contribution > 0) {
+          const start = monthValue(companyRetirementEndYearMonth) + month;
+          actualContributionPeriods.push({ start: monthLabel(start), end: monthLabel(start + 1) });
+        }
+        if (contribution > 0) lastContributionMonth = month;
       }
     }
 
+    if (profile) {
+      contributionEndAge = (baseMonth - birthMonth + lastContributionMonth + 1) / 12;
+      additionalContributionYears = actualContributionPeriods.length / 12;
+    }
     projectedTotal = roundMoney(Math.max(0, projectedTotal));
-    const contributionEndYearMonth = `${birthY + contributionEndAge}-${String(birthM).padStart(2, '0')}`;
+    const contributionEndYearMonth = monthLabel(monthValue(inputs.birthYearMonth) + Math.round(contributionEndAge * 12));
 
     return {
       scenarioInputs: {
         ...inputs,
         dcIdecoReceiptAge: receiptAge,
+        dcReceiptYearMonth: undefined,
+        dcServicePeriods: compactPeriods([{ start: dcJoinStart, end: companyRetirementEndYearMonth }, ...actualContributionPeriods]),
         dcJoinedEndYearMonth: contributionEndYearMonth,
         corporateDcJoinEnd: contributionEndYearMonth,
         corporateDcEstimate: roundMoney(projectedTotal * corporateShare),
@@ -1260,9 +939,10 @@ export function calculateDcTimingComparison(
       },
       contributionEndAge,
       additionalContributionYears,
-      additionalContributions: roundMoney(safeMonthlyContribution * contributionMonths),
+      additionalContributions: roundMoney(actualContributionTotal),
+      contributionNotes: [...contributionNotes],
       projectedTotal,
-      serviceYears: calculateServiceYearsBetween(dcJoinStart, contributionEndYearMonth),
+      serviceYears: profile ? Math.ceil(periodMonths([{ start: dcJoinStart, end: companyRetirementEndYearMonth }, ...actualContributionPeriods]).size / 12) : calculateServiceYearsBetween(dcJoinStart, contributionEndYearMonth),
     };
   };
 
@@ -1271,9 +951,9 @@ export function calculateDcTimingComparison(
     const retirementEndScenario = buildScenarioAtAge(receiptAge, false);
     const candidateResult = runCompassCalculation(candidateScenario.scenarioInputs);
     const retirementEndResult = runCompassCalculation(retirementEndScenario.scenarioInputs);
-    const yearsAfterCompanyRetirement = Math.max(0, receiptAge - inputs.companyRetirementAge);
+    const yearsAfterCompanyRetirement = Math.max(0, Number(receiptDates(candidateScenario.scenarioInputs).dc.slice(0, 4)) - Number(receiptDates(inputs).company.slice(0, 4)));
     const timingRule: DcTimingComparisonResult['timingRule'] =
-      receiptAge === inputs.companyRetirementAge
+      candidateResult.lumpSumScenario.sameYearReceipt
         ? 'same-year'
         : yearsAfterCompanyRetirement <= 19
           ? 'within-19-years'
@@ -1287,7 +967,7 @@ export function calculateDcTimingComparison(
       ? retirementEndResult.combinedAdjustedDeduction
       : retirementEndResult.dcIdecoAdjustedDeduction;
     const configuredEndYearMonth = resolveDcJoinEndYearMonth(inputs);
-    const candidateEndYearMonth = `${birthY + candidateScenario.contributionEndAge}-${String(birthM).padStart(2, '0')}`;
+    const candidateEndYearMonth = monthLabel(monthValue(inputs.birthYearMonth) + Math.round(candidateScenario.contributionEndAge * 12));
     const inputTotalMatches = Math.abs(currentDcTotal - projectedDcIdecoTotal) < 0.01;
 
     return {
@@ -1296,6 +976,8 @@ export function calculateDcTimingComparison(
       contributionEndAge: candidateScenario.contributionEndAge,
       additionalContributionYears: candidateScenario.additionalContributionYears,
       additionalContributions: candidateScenario.additionalContributions,
+      contributionNotes: candidateScenario.contributionNotes,
+      servicePeriods: candidateScenario.scenarioInputs.dcServicePeriods,
       serviceYears: candidateScenario.serviceYears,
       serviceYearsIncrease: Math.max(
         0,
@@ -1352,6 +1034,7 @@ export function calculateDcContributionContinuationImpact(
 
   const retirementEndInputs: CompassInputs = {
     ...inputs,
+    dcServicePeriods: undefined,
     dcJoinedEndYearMonth: companyRetirementYearMonth,
     corporateDcJoinEnd: companyRetirementYearMonth,
   };
@@ -1361,7 +1044,7 @@ export function calculateDcContributionContinuationImpact(
     joinStart,
     companyRetirementYearMonth
   );
-  const currentServiceYears = calculateServiceYearsBetween(
+  const currentServiceYears = inputs.dcServicePeriods ? Math.ceil(periodMonths(inputs.dcServicePeriods).size / 12) : calculateServiceYearsBetween(
     joinStart,
     contributionEndYearMonth
   );
