@@ -92,8 +92,9 @@ function Header() {
 
 function HomePage() {
   const featuredTools = [
+    ...tools.filter((tool) => tool.featured && tool.status === "ベータ版"),
     tools.find((tool) => tool.url === "/lifecompasslab/tools/lifeplan-calculator/"),
-    ...tools.filter((tool) => tool.featured && tool.url !== "/lifecompasslab/tools/lifeplan-calculator/"),
+    ...tools.filter((tool) => tool.featured && tool.status !== "ベータ版" && tool.url !== "/lifecompasslab/tools/lifeplan-calculator/"),
   ]
     .filter((tool): tool is Tool => Boolean(tool))
     .slice(0, 3);
@@ -763,11 +764,13 @@ function Button({
 
 function StatusBadge({ status }: { status: ToolStatus }) {
   const tone =
-    status === "公開中"
-      ? "bg-lightBlue text-blue"
-      : status === "開発中"
-        ? "bg-slate-100 text-navy"
-        : "bg-slate-50 text-sub";
+    status === "ベータ版"
+      ? "bg-amber-50 text-amber-800"
+      : status === "公開中"
+        ? "bg-lightBlue text-blue"
+        : status === "開発中"
+          ? "bg-slate-100 text-navy"
+          : "bg-slate-50 text-sub";
 
   return <span className={`rounded-full px-3 py-1 text-xs font-semibold ${tone}`}>{status}</span>;
 }
