@@ -1,4 +1,4 @@
-export type ToolStatus = "公開中" | "開発中" | "構想中";
+export type ToolStatus = "ベータ版" | "公開中" | "開発中" | "構想中";
 export type ToolIcon = "home" | "compass" | "chart";
 
 export type Tool = {
@@ -25,9 +25,28 @@ export const categoryFilters = [
   "相続",
 ];
 
-export const statuses: ToolStatus[] = ["公開中", "開発中", "構想中"];
+export const statuses: ToolStatus[] = ["ベータ版", "公開中", "開発中", "構想中"];
 
 export const tools: Tool[] = [
+  {
+    "title": "LIFE COMPASS PLAN",
+    "category": "ライフプラン / FP面談 / 意思決定支援",
+    "categories": [
+      "ライフプラン",
+      "家計管理",
+      "教育費",
+      "住宅購入",
+      "資産形成",
+      "退職後資金",
+      "保険"
+    ],
+    "status": "ベータ版",
+    "description": "FPとお客様が人生の選択肢を一緒に考えるためのライフプランツール。現状分析からCOMPASS Studioでの改善案比較、PDFレポートまで一連の流れで検討できます。現在は架空の世帯データを使った検証専用です。実際の顧客情報の入力・顧客への資料交付はお控えください。",
+    "url": "https://life-compass-plan.peppybeak512.chatgpt.site",
+    "buttonLabel": "ベータ版を試す",
+    "icon": "compass",
+    "featured": true
+  },
   {
     title: "家計コンパスHOME",
     category: "住宅購入",
